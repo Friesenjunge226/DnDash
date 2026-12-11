@@ -1,182 +1,312 @@
+from dataclasses import dataclass, field
+import hashlib
 import importlib
+import inspect
+import pkgutil
+import socket
 import flet as ft
-import core.theme as theme_mod
-from core.database import get_conn, init_db
+
+from core.database import ensure_db_ready, get_conn
+from core.theme import (
+    ACCENT_MOSS,
+    BG_CANVAS,
+    BG_ELEVATED,
+    BORDER_SUBTLE,
+    TEXT_MUTED,
+    apply_theme,
+    stat_pill,
+    styled_card,
+)
 from modules.mod1_characters import CharactersModule
-from modules.mod2_scene import SceneModule
+from modules.mod5_lore import LoreNpcModule
+from modules.mod6_inventory import InventoryModule
 
 
-def get_setting(key: str, default: str = "") -> str:
+@dataclass
+class ModuleSpec:
+    key: str
+    title: str
+    icon: str
+    module_class: type
+    order: int = 100
+    dm_only: bool = False
+    pubsub_topics: tuple[str, ...] = ()
+
+
+def _hash_password(password: str, salt: str = "dnd_salt_v1") -> str:
+    return hashlib.sha256(f"{salt}:{password}".encode("utf-8")).hexdigest()
+
+
+def _ensure_users_table() -> None:
     with get_conn() as conn:
-        row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
-        return row["value"] if row else default
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT UNIQUE NOT NULL,
+                password_hash TEXT NOT NULL,
+                role TEXT NOT NULL DEFAULT 'player'
+            )
+            """
+        )
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
+        if "role" not in cols:
+            conn.execute("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'player'")
 
 
-def set_setting(key: str, value: str) -> None:
-    with get_conn() as conn:
-        conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (key, value))
+def _optional_import(module_path: str, attr_name: str):
+    try:
+        mod = importlib.import_module(module_path)
+        return getattr(mod, attr_name, None)
+    except Exception:
+        return None
 
 
-def get_active_scene_summary() -> str:
-    with get_conn() as conn:
-        row = conn.execute(
-            "SELECT title, location, time_of_day, weather FROM scenes WHERE is_active = 1 LIMIT 1"
-        ).fetchone()
-    if not row:
-        return "Scene: Unset"
-    return f"{row['title']} ({row['location']}) • {row['time_of_day']}, {row['weather']}"
+def discover_modules() -> list[ModuleSpec]:
+    """
+    Combines explicit core/known module specs with any extra modules found under
+    `modules/` that declare `MODULE_SPEC`, `register_module()`, or a `*Module` class.
+    """
+    specs_by_key: dict[str, ModuleSpec] = {}
+
+    # 1. Explicit baseline specs (order 1..6)
+    baseline: list[ModuleSpec] = [
+        ModuleSpec(
+            key="characters",
+            title="Characters",
+            icon=ft.Icons.GROUPS,
+            module_class=CharactersModule,
+            order=10,
+            pubsub_topics=("characters_updated",),
+        ),
+    ]
+
+    # Optional Modules 2, 3, 4 if already present in `modules/`
+    env_cls = _optional_import("modules.mod2_environment", "EnvironmentModule")
+    if env_cls:
+        baseline.append(
+            ModuleSpec(
+                key="environment",
+                title="Environment & Maps",
+                icon=ft.Icons.MAP,
+                module_class=env_cls,
+                order=20,
+                pubsub_topics=("environment_updated", "maps_updated", "scenes_updated"),
+            )
+        )
+
+    quests_cls = _optional_import("modules.mod3_quests", "QuestsModule")
+    if quests_cls:
+        baseline.append(
+            ModuleSpec(
+                key="quests",
+                title="Quests",
+                icon=ft.Icons.ASSIGNMENT,
+                module_class=quests_cls,
+                order=30,
+                pubsub_topics=("quests_updated",),
+            )
+        )
+
+    notebooks_cls = _optional_import("modules.mod4_notebooks", "NotebooksModule")
+    if notebooks_cls:
+        baseline.append(
+            ModuleSpec(
+                key="notebooks",
+                title="Notebooks",
+                icon=ft.Icons.EDIT_NOTE,
+                module_class=notebooks_cls,
+                order=40,
+                pubsub_topics=("notebooks_updated",),
+            )
+        )
+
+    baseline.extend(
+        [
+            ModuleSpec(
+                key="lore",
+                title="Lore & NPCs",
+                icon=ft.Icons.AUTO_STORIES,
+                module_class=LoreNpcModule,
+                order=50,
+                pubsub_topics=("lore_updated", "npcs_updated"),
+            ),
+            ModuleSpec(
+                key="inventory",
+                title="Inventory & Loot",
+                icon=ft.Icons.BACKPACK,
+                module_class=InventoryModule,
+                order=60,
+                pubsub_topics=("inventory_updated", "loot_updated"),
+            ),
+        ]
+    )
+
+    for spec in baseline:
+        specs_by_key[spec.key] = spec
+
+    # 2. Auto-discover any additional modules in `modules/` (e.g., mod7_srd.py, mod8_dice.py, mod9_addons.py)
+    import modules as modules_pkg
+
+    for _, name, is_pkg in pkgutil.iter_modules(modules_pkg.__path__):
+        if is_pkg or name.startswith("_"):
+            continue
+        full_name = f"modules.{name}"
+        try:
+            py_mod = importlib.import_module(full_name)
+        except Exception:
+            continue
+
+        discovered: ModuleSpec | None = None
+        if hasattr(py_mod, "register_module") and callable(py_mod.register_module):
+            res = py_mod.register_module()
+            if isinstance(res, ModuleSpec):
+                discovered = res
+            elif isinstance(res, dict) and res.get("module_class"):
+                discovered = ModuleSpec(
+                    key=res.get("key", name),
+                    title=res.get("title", name.replace("_", " ").title()),
+                    icon=res.get("icon", ft.Icons.EXTENSION),
+                    module_class=res["module_class"],
+                    order=int(res.get("order", 90)),
+                    dm_only=bool(res.get("dm_only", False)),
+                    pubsub_topics=tuple(res.get("pubsub_topics", ())),
+                )
+        elif hasattr(py_mod, "MODULE_SPEC") and isinstance(py_mod.MODULE_SPEC, ModuleSpec):
+            discovered = py_mod.MODULE_SPEC
+        else:
+            for attr_name, obj in inspect.getmembers(py_mod, inspect.isclass):
+                if attr_name.endswith("Module") and obj.__module__ == full_name:
+                    meta = getattr(py_mod, "MODULE_META", {}) or {}
+                    mod_key = meta.get("key") or name.removeprefix("mod").split("_", 1)[-1]
+                    discovered = ModuleSpec(
+                        key=mod_key,
+                        title=meta.get("title") or attr_name.removesuffix("Module"),
+                        icon=meta.get("icon") or ft.Icons.EXTENSION,
+                        module_class=obj,
+                        order=int(meta.get("order", 90)),
+                        dm_only=bool(meta.get("dm_only", False)),
+                        pubsub_topics=tuple(meta.get("pubsub_topics", (f"{mod_key}_updated",))),
+                    )
+                    break
+
+        if discovered and discovered.key not in specs_by_key:
+            specs_by_key[discovered.key] = discovered
+
+    return sorted(specs_by_key.values(), key=lambda s: (s.order, s.title))
+
+
+def _is_port_in_use(host: str, port: int) -> bool:
+    check_host = "127.0.0.1" if host in ("0.0.0.0", "") else host
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(0.25)
+        return sock.connect_ex((check_host, port)) == 0
 
 
 def main(page: ft.Page):
-    init_db()
-    page.title = "Campaign Command — D&D 5e Dashboard"
-    page.bgcolor = theme_mod.BG_CANVAS
-    page.theme_mode = ft.ThemeMode.DARK
-    page.theme = theme_mod.build_theme("#3d7a47")
-    page.padding = 14
+    page.title = "D&D 5e Campaign Dashboard — Slate & Moss"
+    apply_theme(page)
+    ensure_db_ready()
+    _ensure_users_table()
 
-    state = {
+    specs = discover_modules()
+
+    state: dict = {
         "user": None,
-        "char_module": None,
-        "scene_module": None,
-        "scene_pill_text": None,
-        "last_username": None,
+        "specs": specs,
+        "instances": {s.key: None for s in specs},
     }
 
-    def reload_theme_live(e=None):
-        importlib.reload(theme_mod)
-        accent = (state["user"] or {}).get("accent_color") or "#3d7a47"
-        page.bgcolor = theme_mod.BG_CANVAS
-        page.theme = theme_mod.build_theme(accent)
-        if state["char_module"]:
-            state["char_module"].refresh()
-        if state["scene_module"]:
-            state["scene_module"].refresh()
-        page.update()
+    def broadcast(payload: dict):
+        page.pubsub.send_all(payload)
 
-    def on_keyboard(e: ft.KeyboardEvent):
-        if e.key.lower() == "t" and e.ctrl and e.shift:
-            reload_theme_live()
+    def on_pubsub_message(message):
+        if not isinstance(message, dict):
+            return
+        topic = message.get("topic")
+        if not topic:
+            return
 
-    page.on_keyboard_event = on_keyboard
-
-    def broadcast(msg: dict):
-        page.pubsub.send_all(msg)
-
-    def on_pubsub_message(msg: dict):
-        topic = msg.get("topic")
         updated = False
-        if topic in ("characters_updated", "ruleset_changed") and state["char_module"]:
-            state["char_module"].refresh()
-            updated = True
-        if topic == "scene_updated":
-            if state["scene_module"]:
-                state["scene_module"].refresh()
-            if state["scene_pill_text"]:
-                state["scene_pill_text"].value = get_active_scene_summary()
-            updated = True
+        for spec in state["specs"]:
+            inst = state["instances"].get(spec.key)
+            if inst is None:
+                continue
+            matched = topic in spec.pubsub_topics or topic == f"{spec.key}_updated"
+            if matched and hasattr(inst, "refresh") and callable(inst.refresh):
+                inst.refresh()
+                updated = True
+
         if updated:
             page.update()
 
     page.pubsub.subscribe(on_pubsub_message)
 
-    # --- Dashboard View (Post-Login) ---
-    def show_dashboard(user: dict):
-        importlib.reload(theme_mod)
-        state["user"] = user
-        state["last_username"] = user["username"]
-        accent = user.get("accent_color") or "#3d7a47"
-        page.bgcolor = theme_mod.BG_CANVAS
-        page.theme = theme_mod.build_theme(accent)
-        page.controls.clear()
-
-        current_ruleset = get_setting("ruleset", "2024")
-        scene_pill_text = ft.Text(
-            get_active_scene_summary(),
-            size=12,
-            weight=ft.FontWeight.BOLD,
-            color="#84c48d",
-        )
-        state["scene_pill_text"] = scene_pill_text
-
-        def on_ruleset_change(new_rs: str):
-            set_setting("ruleset", new_rs)
-            broadcast({"topic": "ruleset_changed", "ruleset": new_rs})
-
-        def on_accent_change(e):
-            hex_code = e.control.value
-            with get_conn() as conn:
-                conn.execute("UPDATE users SET accent_color = ? WHERE id = ?", (hex_code, user["id"]))
-            user["accent_color"] = hex_code
-            page.theme = theme_mod.build_theme(hex_code)
+    def on_keyboard(e: ft.KeyboardEvent):
+        if e.ctrl and e.shift and (e.key or "").upper() == "T":
+            apply_theme(page)
+            for inst in state["instances"].values():
+                if inst is not None and hasattr(inst, "refresh") and callable(inst.refresh):
+                    inst.refresh()
             page.update()
 
-        ruleset_switch = ft.SegmentedButton(
-            selected=[current_ruleset],
-            allow_multiple_selection=False,
-            segments=[
-                ft.Segment(value="2024", label=ft.Text("5e 2024")),
-                ft.Segment(value="2014", label=ft.Text("5e 2014")),
-            ],
-            on_change=lambda e: on_ruleset_change(list(e.control.selected)[0]),
-        )
+    page.on_keyboard_event = on_keyboard
 
-        accent_dd = ft.Dropdown(
-            value=accent,
-            width=155,
-            dense=True,
-            label="Accent",
-            options=[ft.dropdown.Option(hex_val, name) for name, hex_val in theme_mod.ACCENT_PRESETS.items()],
-            on_select=on_accent_change,
-        )
+    def show_dashboard(user: dict):
+        state["user"] = user
+        is_dm = user.get("role") == "dm"
+        active_specs = [s for s in state["specs"] if not (s.dm_only and not is_dm)]
+        state["instances"] = {s.key: None for s in state["specs"]}
 
-        scene_badge = ft.Container(
-            content=ft.Row(
-                spacing=6,
-                controls=[
-                    ft.Icon(ft.Icons.LANDSCAPE, size=15, color="#68b573"),
-                    scene_pill_text,
-                ],
-            ),
-            bgcolor=theme_mod.BG_ELEVATED,
-            border=ft.Border.all(1, theme_mod.BORDER_SUBTLE),
-            padding=ft.Padding.symmetric(horizontal=10, vertical=5),
-            border_radius=6,
-        )
+        tabs: list[ft.Tab] = []
+        tab_views: list[ft.Control] = []
 
-        header_bar = theme_mod.styled_card(
-            padding=10,
+        for spec in active_specs:
+            try:
+                inst = spec.module_class(page=page, current_user=user, broadcast_fn=broadcast)
+            except TypeError:
+                inst = spec.module_class(page, user, broadcast)
+            state["instances"][spec.key] = inst
+
+            tabs.append(ft.Tab(label=spec.title, icon=spec.icon))
+            tab_views.append(
+                ft.Container(
+                    content=inst,
+                    expand=True,
+                    padding=ft.Padding.only(top=10),
+                )
+            )
+
+        def logout(e):
+            state["user"] = None
+            state["instances"] = {s.key: None for s in state["specs"]}
+            show_login()
+
+        top_header = ft.Container(
+            bgcolor=BG_ELEVATED,
+            border=ft.Border.all(1, BORDER_SUBTLE),
+            border_radius=10,
+            padding=ft.Padding.symmetric(horizontal=16, vertical=10),
             content=ft.Row(
                 alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                 wrap=True,
-                run_spacing=8,
                 controls=[
                     ft.Row(
                         spacing=10,
-                        wrap=True,
                         controls=[
-                            ft.Icon(ft.Icons.SHIELD_MOON, size=22, color="#68b573"),
-                            ft.Text("Campaign Command", size=17, weight=ft.FontWeight.BOLD),
-                            theme_mod.stat_pill(f"{user['username']} • {user['role'].upper()}"),
-                            scene_badge,
+                            ft.Icon(ft.Icons.FOREST, color=ACCENT_MOSS, size=24),
+                            ft.Text("Campaign Command", size=18, weight=ft.FontWeight.BOLD),
+                            stat_pill(f"{user['username']} ({user['role'].upper()})", bgcolor="#213825", text_color="#84c48d"),
                         ],
                     ),
                     ft.Row(
                         spacing=8,
-                        wrap=True,
                         controls=[
-                            ruleset_switch,
-                            accent_dd,
+                            ft.Text("Ctrl+Shift+T: Theme Reload", size=11, color=TEXT_MUTED),
                             ft.OutlinedButton(
-                                content="Reload Theme",
-                                icon=ft.Icons.COLOR_LENS,
-                                tooltip="Hot-reload core/theme.py (Ctrl+Shift+T)",
-                                on_click=reload_theme_live,
-                            ),
-                            ft.OutlinedButton(
-                                content="Switch User",
+                                content="Logout",
                                 icon=ft.Icons.LOGOUT,
-                                on_click=lambda e: show_login(),
+                                on_click=logout,
                             ),
                         ],
                     ),
@@ -184,178 +314,122 @@ def main(page: ft.Page):
             ),
         )
 
-        char_mod = CharactersModule(
-            page=page,
-            current_user=user,
-            get_ruleset_fn=lambda: get_setting("ruleset", "2024"),
-            broadcast_fn=broadcast,
-        )
-        scene_mod = SceneModule(
-            page=page,
-            current_user=user,
-            broadcast_fn=broadcast,
-        )
-        state["char_module"] = char_mod
-        state["scene_module"] = scene_mod
+        tab_bar = ft.TabBar(tabs=tabs, scrollable=True)
+        tab_view = ft.TabBarView(expand=True, controls=tab_views)
 
-        def coming_soon(title: str, desc: str) -> ft.Container:
-            return theme_mod.styled_card(
-                expand=True,
-                padding=24,
-                content=ft.Column(
-                    spacing=8,
-                    controls=[
-                        ft.Text(title, size=18, weight=ft.FontWeight.BOLD),
-                        ft.Text(desc, color=theme_mod.TEXT_MUTED),
-                    ],
-                ),
-            )
-
-        tabs = ft.Tabs(
-            selected_index=0,
-            length=6,
+        tabs_container = ft.Tabs(
             expand=True,
+            length=len(tabs),
+            selected_index=0,
             content=ft.Column(
                 expand=True,
-                controls=[
-                    ft.TabBar(
-                        tabs=[
-                            ft.Tab(label="Party & Characters", icon=ft.Icons.PEOPLE),
-                            ft.Tab(label="Scene & Quests", icon=ft.Icons.MAP),
-                            ft.Tab(label="Notebooks", icon=ft.Icons.EDIT_NOTE),
-                            ft.Tab(label="Lore & NPCs", icon=ft.Icons.MENU_BOOK),
-                            ft.Tab(label="Inventory & Loot", icon=ft.Icons.INVENTORY_2),
-                            ft.Tab(label="SRD & Dice", icon=ft.Icons.CASINO),
-                        ]
-                    ),
-                    ft.TabBarView(
-                        expand=True,
-                        controls=[
-                            ft.Container(content=char_mod, expand=True, padding=ft.Padding.only(top=10)),
-                            ft.Container(content=scene_mod, expand=True, padding=ft.Padding.only(top=10)),
-                            coming_soon("Module 4: Three-Tier Writable Notebooks", "Personal, Party-Only (No DM), and Shared."),
-                            coming_soon("Module 5: Lore Wiki & NPC Overview", "DM reveal toggles and secret notes."),
-                            coming_soon("Module 6: Inventory & Mandatory Loot Triage", "Loot distribution lock."),
-                            coming_soon("Module 7 & 8: SRD Rulebook & Live Dice Tray", "2024/2014 lookup and client-synced rolls."),
-                        ],
-                    ),
-                ],
+                spacing=0,
+                controls=[tab_bar, tab_view],
             ),
         )
 
-        page.add(ft.Column(expand=True, spacing=10, controls=[header_bar, tabs]))
-        page.update()
-
-    # --- Login & Player Registration View ---
-    def show_login():
-        state["user"] = None
-        state["char_module"] = None
-        state["scene_module"] = None
-        state["scene_pill_text"] = None
         page.controls.clear()
-
-        with get_conn() as conn:
-            users = [dict(r) for r in conn.execute("SELECT * FROM users ORDER BY role DESC, username ASC").fetchall()]
-
-        default_user_id = str(users[0]["id"]) if users else None
-        if state["last_username"]:
-            match = next((u for u in users if u["username"] == state["last_username"]), None)
-            if match:
-                default_user_id = str(match["id"])
-
-        user_dd = ft.Dropdown(
-            label="Select Account",
-            width=280,
-            options=[ft.dropdown.Option(str(u["id"]), f"{u['username']} ({u['role'].upper()})") for u in users],
-            value=default_user_id,
-        )
-        pin_input = ft.TextField(
-            label="PIN (Default DM: 1234)",
-            password=True,
-            can_reveal_password=True,
-            width=280,
-        )
-        login_err = ft.Text("", color="#d9534f", size=12)
-
-        def do_login(e=None):
-            if not user_dd.value:
-                return
-            with get_conn() as conn:
-                u = conn.execute("SELECT * FROM users WHERE id = ?", (int(user_dd.value),)).fetchone()
-            if u and u["pin"] == (pin_input.value or "").strip():
-                show_dashboard(dict(u))
-            else:
-                login_err.value = "Incorrect PIN."
-                page.update()
-
-        pin_input.on_submit = do_login
-
-        new_user_input = ft.TextField(label="New Player Name", width=280)
-        new_pin_input = ft.TextField(label="Create PIN", password=True, width=280)
-        reg_err = ft.Text("", color="#d9534f", size=12)
-
-        def do_register(e=None):
-            uname = (new_user_input.value or "").strip()
-            upin = (new_pin_input.value or "").strip()
-            if not uname or not upin:
-                reg_err.value = "Username and PIN are required."
-                page.update()
-                return
-            try:
-                with get_conn() as conn:
-                    cur = conn.execute(
-                        "INSERT INTO users (username, role, pin) VALUES (?, 'player', ?)",
-                        (uname, upin),
-                    )
-                    new_u = conn.execute("SELECT * FROM users WHERE id = ?", (cur.lastrowid,)).fetchone()
-                show_dashboard(dict(new_u))
-            except Exception:
-                reg_err.value = "That username already exists."
-                page.update()
-
-        new_pin_input.on_submit = do_register
-
-        login_card = theme_mod.styled_card(
-            padding=24,
-            content=ft.Row(
-                spacing=32,
-                wrap=True,
-                vertical_alignment=ft.CrossAxisAlignment.START,
-                controls=[
-                    ft.Column(
-                        spacing=12,
-                        controls=[
-                            ft.Text("Sign In to Campaign", size=18, weight=ft.FontWeight.BOLD),
-                            user_dd,
-                            pin_input,
-                            login_err,
-                            ft.Button(content="Enter Dashboard", icon=ft.Icons.LOGIN, on_click=do_login),
-                        ],
-                    ),
-                    ft.VerticalDivider(width=1, color=theme_mod.BORDER_SUBTLE),
-                    ft.Column(
-                        spacing=12,
-                        controls=[
-                            ft.Text("New Player Join", size=18, weight=ft.FontWeight.BOLD),
-                            new_user_input,
-                            new_pin_input,
-                            reg_err,
-                            ft.OutlinedButton(
-                                content="Create Player Account",
-                                icon=ft.Icons.PERSON_ADD,
-                                on_click=do_register,
-                            ),
-                        ],
-                    ),
-                ],
-            ),
-        )
-
         page.add(
             ft.Container(
                 expand=True,
-                alignment=ft.Alignment.CENTER,
-                content=login_card,
+                bgcolor=BG_CANVAS,
+                padding=14,
+                content=ft.Column(
+                    expand=True,
+                    spacing=10,
+                    controls=[top_header, tabs_container],
+                ),
+            )
+        )
+        page.update()
+
+    def show_login():
+        user_tf = ft.TextField(label="Username", autofocus=True, dense=True)
+        pass_tf = ft.TextField(
+            label="Password",
+            password=True,
+            can_reveal_password=True,
+            dense=True,
+        )
+        role_dd = ft.Dropdown(
+            label="Role (when registering a new account)",
+            value="player",
+            dense=True,
+            options=[
+                ft.dropdown.Option("player", "Player"),
+                ft.dropdown.Option("dm", "Dungeon Master (DM)"),
+            ],
+        )
+        err_lbl = ft.Text("", size=12, color="#f28b82")
+
+        def do_login(e):
+            uname = (user_tf.value or "").strip()
+            pwd = pass_tf.value or ""
+            if not uname or not pwd:
+                err_lbl.value = "Enter both username and password."
+                page.update()
+                return
+
+            pw_hash = _hash_password(pwd)
+            with get_conn() as conn:
+                row = conn.execute("SELECT * FROM users WHERE username = ?", (uname,)).fetchone()
+                if row is None:
+                    # First-ever user becomes DM automatically; subsequent new users get chosen role
+                    existing_count = conn.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()["cnt"]
+                    chosen_role = "dm" if existing_count == 0 else (role_dd.value or "player")
+                    conn.execute(
+                        "INSERT INTO users (username, password_hash, role) VALUES (?, ?, ?)",
+                        (uname, pw_hash, chosen_role),
+                    )
+                    row = conn.execute("SELECT * FROM users WHERE username = ?", (uname,)).fetchone()
+                else:
+                    if row["password_hash"] != pw_hash:
+                        err_lbl.value = "Invalid password."
+                        page.update()
+                        return
+
+            show_dashboard(dict(row))
+
+        pass_tf.on_submit = do_login
+
+        card = styled_card(
+            width=400,
+            padding=24,
+            content=ft.Column(
+                spacing=12,
+                controls=[
+                    ft.Row(
+                        spacing=8,
+                        controls=[
+                            ft.Icon(ft.Icons.FOREST, color=ACCENT_MOSS, size=28),
+                            ft.Text("Slate & Moss D&D", size=22, weight=ft.FontWeight.BOLD),
+                        ],
+                    ),
+                    ft.Text(
+                        "Sign in or create a local campaign account (first account defaults to DM).",
+                        size=12,
+                        color=TEXT_MUTED,
+                    ),
+                    user_tf,
+                    pass_tf,
+                    role_dd,
+                    err_lbl,
+                    ft.Button(
+                        content="Enter Campaign",
+                        icon=ft.Icons.LOGIN,
+                        on_click=do_login,
+                    ),
+                ],
+            ),
+        )
+
+        page.controls.clear()
+        page.add(
+            ft.Container(
+                expand=True,
+                bgcolor=BG_CANVAS,
+                alignment=ft.Alignment(0, 0),
+                content=card,
             )
         )
         page.update()
@@ -364,4 +438,13 @@ def main(page: ft.Page):
 
 
 if __name__ == "__main__":
-    ft.run(main, view=ft.AppView.WEB_BROWSER, host="0.0.0.0", port=8550)
+    host = "0.0.0.0"
+    port = 8550
+    if _is_port_in_use(host, port):
+        print(f"[warn] Port {port} is already in use. Stop the existing process or run on another port.")
+    ft.run(
+        main,
+        host=host,
+        port=port,
+        assets_dir="maps",
+    )
