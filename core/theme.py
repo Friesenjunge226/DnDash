@@ -23,6 +23,7 @@ def apply_theme(page: ft.Page) -> None:
     page.theme_mode = ft.ThemeMode.DARK
     page.bgcolor = BG_CANVAS
     page.padding = 0
+    page.window.icon = "assets/icon.svg"
 
     page.theme = ft.Theme(
         color_scheme_seed=ACCENT_MOSS,

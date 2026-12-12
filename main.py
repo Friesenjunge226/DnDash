@@ -4,6 +4,8 @@ import secrets
 from dataclasses import dataclass
 from pathlib import Path
 import flet as ft
+import sys
+import subprocess
 
 from core.database import get_conn, init_db
 from core.theme import (
@@ -154,9 +156,45 @@ def _resolve_target_state_keys(topic: str, state: dict) -> list[str]:
 
     return matched
 
+def ensure_desktop_entry(app_id: str, app_name: str, icon_rel_path: str):
+    if sys.platform != "linux":
+        return
+
+    os.environ["FLET_APP_ID"] = app_id
+
+    base_dir = Path(__file__).resolve().parent
+    icon_path = (base_dir / icon_rel_path).resolve()
+    if not icon_path.exists():
+        print(f"[Desktop Entry Warning] Icon not found at: {icon_path}")
+
+    apps_dir = Path.home() / ".local" / "share" / "applications"
+    desktop_file = apps_dir / f"{app_id}.desktop"
+
+    # Always write/update so broken entries or moved paths self-heal
+    apps_dir.mkdir(parents=True, exist_ok=True)
+    exec_cmd = f'"{sys.executable}" "{Path(__file__).resolve()}"'
+    desktop_file.write_text(
+        f"[Desktop Entry]\n"
+        f"Type=Application\n"
+        f"Name={app_name}\n"
+        f"Exec={exec_cmd}\n"
+        f"Icon={icon_path}\n"
+        f"StartupWMClass={app_id}\n"
+        f"Terminal=false\n",
+        encoding="utf-8",
+    )
+
+    subprocess.run(
+        ["update-desktop-database", str(apps_dir)],
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+    
 
 def main(page: ft.Page):
-    page.title = "D&D 5e Campaign Dashboard — Slate & Moss"
+    page.title = "DnDash"
     init_db()
     _ensure_users_schema()
 
@@ -521,4 +559,9 @@ def main(page: ft.Page):
 
 
 if __name__ == "__main__":
+    ensure_desktop_entry(
+        app_id="com.friesenjunge226.dndash",
+        app_name="DnDash",
+        icon_rel_path="assets/icon.svg",
+    )
     ft.run(main, assets_dir=str(MAPS_DIR), port=int(os.environ.get("FLET_PORT", "8550")))
