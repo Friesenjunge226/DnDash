@@ -9,397 +9,335 @@ from core.theme import (
     styled_card,
 )
 
-# 7 Lore Types: (Display Name, Badge BG, Accent/Text FG, Legacy DB Category)
-LORE_TYPES: dict[str, tuple[str, str, str]] = {
-    "Character": ("#1a2b3c", "#64b5f6", "npc"),
-    "Premise": ("#36291a", "#ffcc80", "lore"),
-    "Location": ("#233318", "#a3e635", "location"),
-    "Faction": ("#2d1d36", "#ce93d8", "faction"),
-    "Item": ("#361b1b", "#f28b82", "lore"),
-    "Race": ("#382214", "#fb923c", "lore"),
-    "Custom Rule": ("#262b30", "#cbd5e1", "lore"),
+# Standard D&D 5e 27-Point Buy cost table (scores 8 through 15)
+POINT_BUY_COSTS: dict[int, int] = {
+    8: 0,
+    9: 1,
+    10: 2,
+    11: 3,
+    12: 4,
+    13: 5,
+    14: 7,
+    15: 9,
 }
 
-NPC_DISPOSITIONS: dict[str, tuple[str, str]] = {
-    "Ally": ("#213825", "#84c48d"),
-    "Neutral": ("#262b30", "#cbd5e1"),
-    "Hostile": ("#361b1b", "#f28b82"),
-    "Unknown": ("#36291a", "#ffcc80"),
-}
+MAX_POINT_BUY_BUDGET = 27
+
+DND_CLASSES: list[str] = [
+    "Artificer",
+    "Barbarian",
+    "Bard",
+    "Cleric",
+    "Druid",
+    "Fighter",
+    "Monk",
+    "Paladin",
+    "Ranger",
+    "Rogue",
+    "Sorcerer",
+    "Warlock",
+    "Wizard",
+]
+
+DND_SPECIES: list[str] = [
+    "Human",
+    "Elf",
+    "Dwarf",
+    "Halfling",
+    "Gnome",
+    "Dragonborn",
+    "Tiefling",
+    "Orc",
+    "Goliath",
+    "Aasimar",
+]
 
 
-def _ensure_lore_npc_schema() -> None:
+def _ability_mod(score: int) -> int:
+    return (int(score) - 10) // 2
+
+
+def _fmt_mod(score: int) -> str:
+    m = _ability_mod(score)
+    return f"+{m}" if m >= 0 else str(m)
+
+
+def _calc_point_buy_spent(scores: dict[str, int]) -> int:
+    return sum(POINT_BUY_COSTS.get(max(8, min(15, int(v))), 0) for v in scores.values())
+
+
+def _ensure_characters_schema() -> None:
     with get_conn() as conn:
         conn.execute(
             """
-            CREATE TABLE IF NOT EXISTS lore_entries (
+            CREATE TABLE IF NOT EXISTS characters (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                title TEXT NOT NULL DEFAULT 'Untitled Lore',
-                category TEXT NOT NULL DEFAULT 'lore',
-                lore_type TEXT NOT NULL DEFAULT 'Premise',
-                tags TEXT NOT NULL DEFAULT '',
-                public_body TEXT NOT NULL DEFAULT '',
-                dm_secret TEXT NOT NULL DEFAULT '',
-                revealed INTEGER NOT NULL DEFAULT 0
+                user_id INTEGER,
+                name TEXT NOT NULL,
+                species TEXT NOT NULL DEFAULT 'Human',
+                class_name TEXT NOT NULL DEFAULT 'Fighter',
+                subclass TEXT NOT NULL DEFAULT '',
+                level INTEGER NOT NULL DEFAULT 1,
+                hp_current INTEGER NOT NULL DEFAULT 10,
+                hp_max INTEGER NOT NULL DEFAULT 10,
+                ac INTEGER NOT NULL DEFAULT 10,
+                speed INTEGER NOT NULL DEFAULT 30,
+                str_score INTEGER NOT NULL DEFAULT 10,
+                dex_score INTEGER NOT NULL DEFAULT 10,
+                con_score INTEGER NOT NULL DEFAULT 10,
+                int_score INTEGER NOT NULL DEFAULT 10,
+                wis_score INTEGER NOT NULL DEFAULT 10,
+                cha_score INTEGER NOT NULL DEFAULT 10,
+                background TEXT NOT NULL DEFAULT '',
+                notes TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'active'
             )
             """
         )
-        lore_cols = {r["name"] for r in conn.execute("PRAGMA table_info(lore_entries)").fetchall()}
-        lore_migrations = {
-            "title": "ALTER TABLE lore_entries ADD COLUMN title TEXT NOT NULL DEFAULT 'Untitled Lore'",
-            "category": "ALTER TABLE lore_entries ADD COLUMN category TEXT NOT NULL DEFAULT 'lore'",
-            "lore_type": "ALTER TABLE lore_entries ADD COLUMN lore_type TEXT NOT NULL DEFAULT 'Premise'",
-            "tags": "ALTER TABLE lore_entries ADD COLUMN tags TEXT NOT NULL DEFAULT ''",
-            "public_body": "ALTER TABLE lore_entries ADD COLUMN public_body TEXT NOT NULL DEFAULT ''",
-            "dm_secret": "ALTER TABLE lore_entries ADD COLUMN dm_secret TEXT NOT NULL DEFAULT ''",
-            "revealed": "ALTER TABLE lore_entries ADD COLUMN revealed INTEGER NOT NULL DEFAULT 0",
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(characters)").fetchall()}
+        migrations = {
+            "user_id": "ALTER TABLE characters ADD COLUMN user_id INTEGER",
+            "species": "ALTER TABLE characters ADD COLUMN species TEXT NOT NULL DEFAULT 'Human'",
+            "class_name": "ALTER TABLE characters ADD COLUMN class_name TEXT NOT NULL DEFAULT 'Fighter'",
+            "subclass": "ALTER TABLE characters ADD COLUMN subclass TEXT NOT NULL DEFAULT ''",
+            "level": "ALTER TABLE characters ADD COLUMN level INTEGER NOT NULL DEFAULT 1",
+            "hp_current": "ALTER TABLE characters ADD COLUMN hp_current INTEGER NOT NULL DEFAULT 10",
+            "hp_max": "ALTER TABLE characters ADD COLUMN hp_max INTEGER NOT NULL DEFAULT 10",
+            "ac": "ALTER TABLE characters ADD COLUMN ac INTEGER NOT NULL DEFAULT 10",
+            "speed": "ALTER TABLE characters ADD COLUMN speed INTEGER NOT NULL DEFAULT 30",
+            "str_score": "ALTER TABLE characters ADD COLUMN str_score INTEGER NOT NULL DEFAULT 10",
+            "dex_score": "ALTER TABLE characters ADD COLUMN dex_score INTEGER NOT NULL DEFAULT 10",
+            "con_score": "ALTER TABLE characters ADD COLUMN con_score INTEGER NOT NULL DEFAULT 10",
+            "int_score": "ALTER TABLE characters ADD COLUMN int_score INTEGER NOT NULL DEFAULT 10",
+            "wis_score": "ALTER TABLE characters ADD COLUMN wis_score INTEGER NOT NULL DEFAULT 10",
+            "cha_score": "ALTER TABLE characters ADD COLUMN cha_score INTEGER NOT NULL DEFAULT 10",
+            "background": "ALTER TABLE characters ADD COLUMN background TEXT NOT NULL DEFAULT ''",
+            "notes": "ALTER TABLE characters ADD COLUMN notes TEXT NOT NULL DEFAULT ''",
+            "status": "ALTER TABLE characters ADD COLUMN status TEXT NOT NULL DEFAULT 'active'",
         }
-        for col_name, sql in lore_migrations.items():
-            if col_name not in lore_cols:
+        for col_name, sql in migrations.items():
+            if col_name not in cols:
                 conn.execute(sql)
 
-        if "name" in lore_cols:
+        if "class" in cols:
             conn.execute(
-                "UPDATE lore_entries SET name = COALESCE(name, title, 'Untitled Lore') WHERE name IS NULL"
+                """
+                UPDATE characters
+                SET class_name = COALESCE(NULLIF(class_name, ''), "class", 'Fighter')
+                WHERE class_name IS NULL OR class_name = ''
+                """
             )
 
-        # Backfill lore_type from legacy category if needed
-        conn.execute(
-            """
-            UPDATE lore_entries
-            SET lore_type = CASE lower(COALESCE(category, 'lore'))
-                WHEN 'npc' THEN 'Character'
-                WHEN 'location' THEN 'Location'
-                WHEN 'faction' THEN 'Faction'
-                ELSE 'Premise'
-            END
-            WHERE lore_type IS NULL OR lore_type = ''
-            """
-        )
 
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS npc_entries (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL DEFAULT 'Unnamed NPC',
-                role_title TEXT NOT NULL DEFAULT '',
-                location TEXT NOT NULL DEFAULT '',
-                disposition TEXT NOT NULL DEFAULT 'Neutral',
-                tags TEXT NOT NULL DEFAULT '',
-                public_bio TEXT NOT NULL DEFAULT '',
-                dm_secret TEXT NOT NULL DEFAULT '',
-                revealed INTEGER NOT NULL DEFAULT 0
-            )
-            """
-        )
-        npc_cols = {r["name"] for r in conn.execute("PRAGMA table_info(npc_entries)").fetchall()}
-        npc_migrations = {
-            "name": "ALTER TABLE npc_entries ADD COLUMN name TEXT NOT NULL DEFAULT 'Unnamed NPC'",
-            "role_title": "ALTER TABLE npc_entries ADD COLUMN role_title TEXT NOT NULL DEFAULT ''",
-            "location": "ALTER TABLE npc_entries ADD COLUMN location TEXT NOT NULL DEFAULT ''",
-            "disposition": "ALTER TABLE npc_entries ADD COLUMN disposition TEXT NOT NULL DEFAULT 'Neutral'",
-            "tags": "ALTER TABLE npc_entries ADD COLUMN tags TEXT NOT NULL DEFAULT ''",
-            "public_bio": "ALTER TABLE npc_entries ADD COLUMN public_bio TEXT NOT NULL DEFAULT ''",
-            "dm_secret": "ALTER TABLE npc_entries ADD COLUMN dm_secret TEXT NOT NULL DEFAULT ''",
-            "revealed": "ALTER TABLE npc_entries ADD COLUMN revealed INTEGER NOT NULL DEFAULT 0",
-        }
-        for col_name, sql in npc_migrations.items():
-            if col_name not in npc_cols:
-                conn.execute(sql)
-
-
-class LoreNpcModule(ft.Column):
+class CharactersModule(ft.Column):
     def __init__(self, page: ft.Page, current_user: dict, broadcast_fn):
         super().__init__(expand=True, spacing=12)
         self.app_page = page
         self.user = current_user
         self.broadcast = broadcast_fn
-        _ensure_lore_npc_schema()
+        _ensure_characters_schema()
 
-        self.mode = "lore"  # "lore" or "npcs"
-        self.selected_id: int | None = None
-        self.editing_id: int | None = None
-        self.type_filter = "All"
-        self.search_query = ""
-        self.tag_filter = ""
+        self.mode = "roster"
+        self.selected_char_id: int | None = None
+        self.editing_char_id: int | None = None
 
-        self.filter_chips_row: ft.Row = ft.Row(spacing=6, wrap=True)
-        self.list_header_lbl = ft.Text("Entries", size=15, weight=ft.FontWeight.BOLD)
-        self.list_col: ft.Column = ft.Column(expand=True, spacing=8, scroll=ft.ScrollMode.AUTO)
-        self.detail_container: ft.Container = ft.Container(expand=True)
-        self.form_container: ft.Container = ft.Container(expand=True)
+        self.forge_scores: dict[str, int] = {
+            "str": 8,
+            "dex": 8,
+            "con": 8,
+            "int": 8,
+            "wis": 8,
+            "cha": 8,
+        }
 
         self.mode_switch = ft.SegmentedButton(
             selected=[self.mode],
             allow_multiple_selection=False,
             segments=[
-                ft.Segment(value="lore", label=ft.Text("Lore Codex (7 Types)"), icon=ft.Icon(ft.Icons.AUTO_STORIES)),
-                ft.Segment(value="npcs", label=ft.Text("NPC Roster"), icon=ft.Icon(ft.Icons.PERSON_SEARCH)),
+                ft.Segment(value="roster", label=ft.Text("Party Roster"), icon=ft.Icon(ft.Icons.GROUPS)),
+                ft.Segment(value="forge", label=ft.Text("Point-Buy Forge (27 pts)"), icon=ft.Icon(ft.Icons.AUTO_FIX_HIGH)),
             ],
             on_change=lambda e: self._switch_mode(list(e.control.selected)[0]),
         )
 
-        self.search_tf = ft.TextField(
-            hint_text="Search title, text, location...",
-            width=220,
-            dense=True,
-            prefix_icon=ft.Icons.SEARCH,
-            on_change=lambda e: self._on_filter(q=e.control.value or ""),
-        )
-        self.tag_tf = ft.TextField(
-            hint_text="Filter by tag...",
-            width=165,
-            dense=True,
-            prefix_icon=ft.Icons.TAG,
-            on_change=lambda e: self._on_filter(t=e.control.value or ""),
-        )
-
-        top_bar = ft.Row(
-            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-            wrap=True,
-            spacing=10,
-            controls=[
-                self.mode_switch,
-                ft.Row(spacing=8, wrap=True, controls=[self.search_tf, self.tag_tf]),
-            ],
-        )
-
-        split_row = ft.Row(
-            expand=True,
-            spacing=14,
-            vertical_alignment=ft.CrossAxisAlignment.START,
-            controls=[
-                ft.Container(
-                    expand=2,
-                    content=styled_card(
-                        expand=True,
-                        padding=14,
-                        content=ft.Column(
-                            expand=True,
-                            spacing=10,
-                            controls=[
-                                self.list_header_lbl,
-                                self.list_col,
-                            ],
-                        ),
+        self.body_container: ft.Container = ft.Container(expand=True)
+        self.controls = [
+            ft.Row(
+                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                wrap=True,
+                controls=[
+                    self.mode_switch,
+                    stat_pill(
+                        f"Signed in as {self.user.get('username', 'Adventurer')} ({self.user.get('role', 'player').upper()})",
+                        bgcolor="#213825",
+                        text_color="#84c48d",
                     ),
-                ),
-                ft.Container(expand=4, content=self.detail_container),
-            ],
-        )
-        if self.user["role"] == "dm":
-            split_row.controls.append(ft.Container(expand=3, content=self.form_container))
-
-        self.controls = [top_bar, self.filter_chips_row, split_row]
+                ],
+            ),
+            self.body_container,
+        ]
         self.refresh()
 
     def _switch_mode(self, new_mode: str):
         self.mode = new_mode
-        self.selected_id = None
-        self.editing_id = None
-        self.type_filter = "All"
+        self.editing_char_id = None
         self.refresh()
         self.app_page.update()
 
-    def _set_type_filter(self, filter_val: str):
-        self.type_filter = filter_val
-        self.editing_id = None
-        self.refresh()
-        self.app_page.update()
-
-    def _on_filter(self, q: str | None = None, t: str | None = None):
-        if q is not None:
-            self.search_query = q.strip().lower()
-        if t is not None:
-            self.tag_filter = t.strip().lower()
-        self.refresh()
-        self.app_page.update()
-
-    def _fetch_items(self) -> list[dict]:
-        is_dm = self.user["role"] == "dm"
+    def _fetch_users(self) -> list[dict]:
         with get_conn() as conn:
-            if self.mode == "lore":
-                sql = "SELECT * FROM lore_entries" + ("" if is_dm else " WHERE revealed = 1") + " ORDER BY id DESC"
-            else:
-                sql = "SELECT * FROM npc_entries" + ("" if is_dm else " WHERE revealed = 1") + " ORDER BY id DESC"
-            rows = [dict(r) for r in conn.execute(sql).fetchall()]
+            rows = conn.execute("SELECT id, username, role FROM users ORDER BY username ASC").fetchall()
+            return [dict(r) for r in rows]
 
-        filtered: list[dict] = []
-        for item in rows:
-            if self.type_filter != "All":
-                if self.mode == "lore":
-                    lt = item.get("lore_type") or "Premise"
-                    if lt != self.type_filter:
-                        continue
-                else:
-                    disp = item.get("disposition") or "Neutral"
-                    if disp != self.type_filter:
-                        continue
+    def _fetch_characters(self) -> list[dict]:
+        with get_conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT c.*, u.username AS owner_username
+                FROM characters c
+                LEFT JOIN users u ON c.user_id = u.id
+                WHERE COALESCE(c.status, 'active') != 'deleted'
+                ORDER BY c.id ASC
+                """
+            ).fetchall()
+            return [dict(r) for r in rows]
 
-            if self.tag_filter:
-                tags = [x.strip().lower() for x in (item.get("tags") or "").split(",") if x.strip()]
-                if not any(self.tag_filter in x for x in tags):
-                    continue
+    def _can_edit_char(self, char: dict) -> bool:
+        if self.user.get("role") == "dm":
+            return True
+        return char.get("user_id") == self.user.get("id")
 
-            if self.search_query:
-                blob = " ".join(
-                    str(item.get(k) or "")
-                    for k in (
-                        "title",
-                        "name",
-                        "lore_type",
-                        "category",
-                        "role_title",
-                        "location",
-                        "disposition",
-                        "tags",
-                        "public_body",
-                        "public_bio",
-                    )
-                ).lower()
-                if self.search_query not in blob:
-                    continue
-            filtered.append(item)
-        return filtered
+    def _adjust_hp(self, char_id: int, delta: int):
+        with get_conn() as conn:
+            row = conn.execute("SELECT hp_current, hp_max FROM characters WHERE id = ?", (char_id,)).fetchone()
+            if not row:
+                return
+            hp_max = max(1, int(row["hp_max"] or 1))
+            new_hp = max(0, min(hp_max, int(row["hp_current"] or 0) + delta))
+            conn.execute("UPDATE characters SET hp_current = ? WHERE id = ?", (new_hp, char_id))
+        self.broadcast({"topic": "characters_updated"})
 
-    def _toggle_reveal(self, item_id: int, current_revealed: int):
-        if self.user["role"] != "dm":
+    def _delete_char(self, char_id: int):
+        with get_conn() as conn:
+            conn.execute("UPDATE characters SET status = 'deleted' WHERE id = ?", (char_id,))
+        if self.selected_char_id == char_id:
+            self.selected_char_id = None
+        if self.editing_char_id == char_id:
+            self.editing_char_id = None
+        self.broadcast({"topic": "characters_updated"})
+
+    def _assign_owner(self, char_id: int, user_id_str: str):
+        if self.user.get("role") != "dm":
             return
-        table = "lore_entries" if self.mode == "lore" else "npc_entries"
-        new_val = 0 if current_revealed else 1
+        uid = None if user_id_str == "unassigned" else int(user_id_str)
         with get_conn() as conn:
-            conn.execute(f"UPDATE {table} SET revealed = ? WHERE id = ?", (new_val, item_id))
-        self.broadcast({"topic": "lore_updated"})
-
-    def _delete_item(self, item_id: int):
-        if self.user["role"] != "dm":
-            return
-        table = "lore_entries" if self.mode == "lore" else "npc_entries"
-        with get_conn() as conn:
-            conn.execute(f"DELETE FROM {table} WHERE id = ?", (item_id,))
-        if self.selected_id == item_id:
-            self.selected_id = None
-        if self.editing_id == item_id:
-            self.editing_id = None
-        self.broadcast({"topic": "lore_updated"})
-
-    def _select_item(self, item_id: int):
-        self.selected_id = item_id
-        if self.editing_id != item_id:
-            self.editing_id = None
-        self.refresh()
-        self.app_page.update()
-
-    def _build_filter_chips(self):
-        chips: list[ft.Control] = []
-        all_selected = self.type_filter == "All"
-        chips.append(
-            ft.Button(
-                content="All",
-                bgcolor="#3d7a47" if all_selected else BG_ELEVATED,
-                color="#ffffff" if all_selected else TEXT_MUTED,
-                on_click=lambda e: self._set_type_filter("All"),
-            )
-        )
-        if self.mode == "lore":
-            for ltype, (bg, fg, _) in LORE_TYPES.items():
-                is_sel = self.type_filter == ltype
-                chips.append(
-                    ft.Button(
-                        content=ltype,
-                        bgcolor=bg if is_sel else BG_ELEVATED,
-                        color=fg,
-                        on_click=lambda e, val=ltype: self._set_type_filter(val),
-                    )
-                )
-        else:
-            for disp, (bg, fg) in NPC_DISPOSITIONS.items():
-                is_sel = self.type_filter == disp
-                chips.append(
-                    ft.Button(
-                        content=disp,
-                        bgcolor=bg if is_sel else BG_ELEVATED,
-                        color=fg,
-                        on_click=lambda e, val=disp: self._set_type_filter(val),
-                    )
-                )
-        self.filter_chips_row.controls = chips
+            conn.execute("UPDATE characters SET user_id = ? WHERE id = ?", (uid, char_id))
+        self.broadcast({"topic": "characters_updated"})
 
     def refresh(self):
-        self._build_filter_chips()
-        items = self._fetch_items()
-        is_dm = self.user["role"] == "dm"
+        self.mode_switch.selected = [self.mode]
+        if self.mode == "forge":
+            self.body_container.content = self._build_forge_view()
+        else:
+            self.body_container.content = self._build_roster_view()
 
-        revealed_count = sum(1 for x in items if x.get("revealed"))
-        self.list_header_lbl.value = (
-            f"Entries ({len(items)} • {revealed_count} revealed)" if is_dm else f"Entries ({len(items)})"
-        )
+    def _build_roster_view(self) -> ft.Control:
+        chars = self._fetch_characters()
+        users = self._fetch_users()
+        is_dm = self.user.get("role") == "dm"
 
-        if self.selected_id is None or not any(x["id"] == self.selected_id for x in items):
-            self.selected_id = items[0]["id"] if items else None
+        if self.selected_char_id is None or not any(c["id"] == self.selected_char_id for c in chars):
+            mine = [c for c in chars if c.get("user_id") == self.user.get("id")]
+            self.selected_char_id = mine[0]["id"] if mine else (chars[0]["id"] if chars else None)
 
-        list_controls: list[ft.Control] = []
-        if not items:
-            list_controls.append(
-                ft.Text(
-                    "No revealed entries match your filter." if not is_dm else "No entries match your filter.",
-                    size=12,
-                    color=TEXT_MUTED,
-                    italic=True,
+        roster_cards: list[ft.Control] = []
+        if not chars:
+            roster_cards.append(
+                ft.Container(
+                    padding=20,
+                    content=ft.Column(
+                        spacing=8,
+                        controls=[
+                            ft.Text("No characters forged yet.", size=14, weight=ft.FontWeight.BOLD),
+                            ft.Text("Switch to Point-Buy Forge to create your first hero.", size=12, color=TEXT_MUTED),
+                            ft.Button(
+                                content="Open Point-Buy Forge",
+                                icon=ft.Icons.ADD,
+                                on_click=lambda e: self._switch_mode("forge"),
+                            ),
+                        ],
+                    ),
                 )
             )
         else:
-            for item in items:
-                is_sel = item["id"] == self.selected_id
-                heading = item["title"] if self.mode == "lore" else item["name"]
+            for c in chars:
+                is_sel = c["id"] == self.selected_char_id
+                is_mine = c.get("user_id") == self.user.get("id")
+                hp_cur = int(c.get("hp_current") or 0)
+                hp_max = max(1, int(c.get("hp_max") or 1))
+                hp_ratio = max(0.0, min(1.0, hp_cur / hp_max))
+                hp_color = "#68b573" if hp_ratio > 0.5 else ("#ffcc80" if hp_ratio > 0.25 else "#f28b82")
 
-                if self.mode == "lore":
-                    ltype = item.get("lore_type") or "Premise"
-                    badge_bg, badge_fg, _ = LORE_TYPES.get(ltype, ("#36291a", "#ffcc80", "lore"))
-                    badge_label = ltype
-                    sub = item.get("tags") or "No tags"
-                else:
-                    disp = item.get("disposition") or "Neutral"
-                    badge_bg, badge_fg = NPC_DISPOSITIONS.get(disp, ("#262b30", "#cbd5e1"))
-                    badge_label = disp
-                    sub = f"{item.get('role_title') or 'NPC'} • {item.get('location') or 'Unknown'}"
-
-                top_row_controls: list[ft.Control] = [
-                    ft.Container(
-                        width=4,
-                        height=16,
-                        bgcolor=badge_fg,
-                        border_radius=2,
-                    ),
-                    ft.Text(heading, size=13, weight=ft.FontWeight.BOLD, expand=True),
-                    stat_pill(badge_label, bgcolor=badge_bg, text_color=badge_fg),
+                pills: list[ft.Control] = [
+                    stat_pill(f"Lvl {c.get('level', 1)} {c.get('class_name', 'Fighter')}", bgcolor="#213825", text_color="#84c48d"),
+                    stat_pill(f"AC {c.get('ac', 10)}"),
+                    stat_pill(f"HP {hp_cur}/{hp_max}"),
                 ]
-                if is_dm and not item.get("revealed"):
-                    top_row_controls.append(
-                        stat_pill("HIDDEN", bgcolor="#2e2018", text_color="#e09f3e")
-                    )
+                if is_mine:
+                    pills.append(stat_pill("YOUR HERO", bgcolor="#1a2b3c", text_color="#64b5f6"))
+                elif c.get("owner_username"):
+                    pills.append(stat_pill(f"Player: {c['owner_username']}"))
 
-                list_controls.append(
+                roster_cards.append(
                     ft.Container(
                         bgcolor="#213825" if is_sel else BG_ELEVATED,
-                        border=ft.Border.all(1, badge_fg if is_sel else BORDER_SUBTLE),
+                        border=ft.Border.all(1, "#68b573" if is_sel else BORDER_SUBTLE),
                         border_radius=8,
-                        padding=10,
-                        on_click=lambda e, iid=item["id"]: self._select_item(iid),
+                        padding=12,
+                        on_click=lambda e, cid=c["id"]: self._select_char(cid),
                         content=ft.Column(
-                            spacing=4,
+                            spacing=6,
                             controls=[
-                                ft.Row(spacing=6, controls=top_row_controls),
-                                ft.Text(sub, size=11, color=TEXT_MUTED, max_lines=1),
+                                ft.Row(
+                                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                                    controls=[
+                                        ft.Text(c["name"], size=15, weight=ft.FontWeight.BOLD),
+                                        ft.Text(c.get("species") or "Human", size=12, color=TEXT_MUTED),
+                                    ],
+                                ),
+                                ft.Row(spacing=6, wrap=True, controls=pills),
+                                ft.ProgressBar(value=hp_ratio, color=hp_color, bgcolor=BG_CANVAS, height=5),
                             ],
                         ),
                     )
                 )
-        self.list_col.controls = list_controls
 
-        selected = next((x for x in items if x["id"] == self.selected_id), None)
+        left_pane = styled_card(
+            expand=True,
+            padding=14,
+            content=ft.Column(
+                expand=True,
+                spacing=10,
+                controls=[
+                    ft.Row(
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        controls=[
+                            ft.Text(f"Active Party ({len(chars)})", size=16, weight=ft.FontWeight.BOLD),
+                            ft.Button(
+                                content="New Hero",
+                                icon=ft.Icons.PERSON_ADD,
+                                on_click=lambda e: self._switch_mode("forge"),
+                            ),
+                        ],
+                    ),
+                    ft.Column(expand=True, spacing=8, scroll=ft.ScrollMode.AUTO, controls=roster_cards),
+                ],
+            ),
+        )
+
+        selected = next((c for c in chars if c["id"] == self.selected_char_id), None)
         if not selected:
-            self.detail_container.content = styled_card(
+            right_pane: ft.Control = styled_card(
                 expand=True,
                 padding=24,
                 content=ft.Column(
@@ -408,415 +346,545 @@ class LoreNpcModule(ft.Column):
                     horizontal_alignment=ft.CrossAxisAlignment.CENTER,
                     spacing=8,
                     controls=[
-                        ft.Icon(ft.Icons.MENU_BOOK, size=42, color=TEXT_MUTED),
-                        ft.Text("Select an Entry", size=18, weight=ft.FontWeight.BOLD),
-                        ft.Text(
-                            "Choose a Lore entry or NPC on the left to inspect its details.",
-                            color=TEXT_MUTED,
-                        ),
+                        ft.Icon(ft.Icons.SHIELD, size=44, color=TEXT_MUTED),
+                        ft.Text("No Character Selected", size=18, weight=ft.FontWeight.BOLD),
+                        ft.Text("Select a hero from the Party Roster or forge a new one.", color=TEXT_MUTED),
                     ],
                 ),
             )
-        elif is_dm and self.editing_id == selected["id"]:
-            self.detail_container.content = self._build_inline_edit_card(selected)
+        elif self.editing_char_id == selected["id"] and self._can_edit_char(selected):
+            right_pane = self._build_edit_sheet(selected, users, is_dm)
         else:
-            self.detail_container.content = self._build_detail_card(selected, is_dm)
+            right_pane = self._build_character_sheet(selected, users, is_dm)
 
-        if is_dm:
-            self._build_dm_form()
+        return ft.Row(
+            expand=True,
+            spacing=14,
+            vertical_alignment=ft.CrossAxisAlignment.START,
+            controls=[
+                ft.Container(content=left_pane, expand=2),
+                ft.Container(content=right_pane, expand=4),
+            ],
+        )
 
-    def _build_detail_card(self, item: dict, is_dm: bool) -> ft.Container:
-        is_lore = self.mode == "lore"
-        title_txt = item["title"] if is_lore else item["name"]
-        body_txt = item["public_body"] if is_lore else item["public_bio"]
+    def _select_char(self, char_id: int):
+        self.selected_char_id = char_id
+        if self.editing_char_id != char_id:
+            self.editing_char_id = None
+        self.refresh()
+        self.app_page.update()
 
-        pills: list[ft.Control] = []
-        if is_lore:
-            ltype = item.get("lore_type") or "Premise"
-            bg, fg, _ = LORE_TYPES.get(ltype, ("#36291a", "#ffcc80", "lore"))
-            pills.append(stat_pill(ltype.upper(), bgcolor=bg, text_color=fg))
-        else:
-            disp = item.get("disposition") or "Neutral"
-            bg, fg = NPC_DISPOSITIONS.get(disp, ("#262b30", "#cbd5e1"))
-            pills.append(stat_pill(disp.upper(), bgcolor=bg, text_color=fg))
-            if item.get("role_title"):
-                pills.append(stat_pill(item["role_title"]))
-            if item.get("location"):
-                pills.append(stat_pill(f"Location: {item['location']}"))
+    def _build_character_sheet(self, c: dict, users: list[dict], is_dm: bool) -> ft.Container:
+        can_edit = self._can_edit_char(c)
+        hp_cur = int(c.get("hp_current") or 0)
+        hp_max = max(1, int(c.get("hp_max") or 1))
+        prof_bonus = 2 + (max(1, int(c.get("level") or 1)) - 1) // 4
 
-        for tg in [x.strip() for x in (item.get("tags") or "").split(",") if x.strip()]:
-            pills.append(stat_pill(f"#{tg}"))
-
-        header_right: list[ft.Control] = []
-        if is_dm:
-            rev = int(bool(item.get("revealed")))
-            header_right.extend(
-                [
-                    ft.OutlinedButton(
-                        content="Edit",
-                        icon=ft.Icons.EDIT,
-                        on_click=lambda e, iid=item["id"]: self._start_edit(iid),
-                    ),
-                    ft.Button(
-                        content="Hide" if rev else "Reveal",
-                        icon=ft.Icons.VISIBILITY_OFF if rev else ft.Icons.VISIBILITY,
-                        on_click=lambda e, iid=item["id"], r=rev: self._toggle_reveal(iid, r),
-                    ),
-                    ft.IconButton(
-                        ft.Icons.DELETE_OUTLINE,
-                        tooltip="Delete Entry",
-                        on_click=lambda e, iid=item["id"]: self._delete_item(iid),
-                    ),
-                ]
-            )
-
-        detail_children: list[ft.Control] = [
-            ft.Row(
-                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-                wrap=True,
-                controls=[
-                    ft.Text(title_txt, size=22, weight=ft.FontWeight.BOLD),
-                    ft.Row(spacing=8, controls=header_right),
-                ],
-            ),
-            ft.Row(spacing=6, wrap=True, controls=pills),
-            ft.Divider(height=1, color=BORDER_SUBTLE),
-            ft.Container(
-                expand=True,
-                bgcolor=BG_CANVAS,
-                border=ft.Border.all(1, BORDER_SUBTLE),
-                border_radius=8,
-                padding=14,
-                content=ft.Column(
-                    expand=True,
-                    scroll=ft.ScrollMode.AUTO,
-                    controls=[
-                        ft.Markdown(
-                            body_txt or "*No public details recorded yet.*",
-                            selectable=True,
-                        )
-                    ],
-                ),
-            ),
+        abilities = [
+            ("STR", int(c.get("str_score") or 10)),
+            ("DEX", int(c.get("dex_score") or 10)),
+            ("CON", int(c.get("con_score") or 10)),
+            ("INT", int(c.get("int_score") or 10)),
+            ("WIS", int(c.get("wis_score") or 10)),
+            ("CHA", int(c.get("cha_score") or 10)),
         ]
 
-        if is_dm:
-            detail_children.append(
+        stat_boxes: list[ft.Control] = []
+        for abbr, val in abilities:
+            stat_boxes.append(
                 ft.Container(
-                    bgcolor="#241c18",
-                    border=ft.Border.all(1, "#5c3c24"),
-                    border_radius=8,
-                    padding=12,
+                    width=102,
+                    bgcolor=BG_ELEVATED,
+                    border=ft.Border.all(1, BORDER_SUBTLE),
+                    border_radius=10,
+                    padding=10,
                     content=ft.Column(
-                        spacing=4,
+                        horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                        spacing=2,
                         controls=[
-                            ft.Text(
-                                "DM Secret Notes (Hidden from Players)",
-                                size=12,
-                                weight=ft.FontWeight.BOLD,
-                                color="#e09f3e",
-                            ),
-                            ft.Text(item.get("dm_secret") or "No secret notes.", size=13, color="#e8c38a", selectable=True),
+                            ft.Text(abbr, size=11, weight=ft.FontWeight.BOLD, color=TEXT_MUTED),
+                            ft.Text(_fmt_mod(val), size=20, weight=ft.FontWeight.BOLD, color="#84c48d"),
+                            stat_pill(f"Score {val}"),
                         ],
                     ),
                 )
             )
 
+        header_actions: list[ft.Control] = []
+        if is_dm:
+            owner_opts = [ft.dropdown.Option("unassigned", "Unassigned")] + [
+                ft.dropdown.Option(str(u["id"]), f"Player: {u['username']}") for u in users
+            ]
+            current_owner_val = str(c["user_id"]) if c.get("user_id") is not None else "unassigned"
+            header_actions.append(
+                ft.Dropdown(
+                    value=current_owner_val,
+                    width=185,
+                    dense=True,
+                    tooltip="Assign character to player",
+                    options=owner_opts,
+                    on_select=lambda e, cid=c["id"]: self._assign_owner(cid, e.control.value or "unassigned"),
+                )
+            )
+        if can_edit:
+            header_actions.append(
+                ft.OutlinedButton(
+                    content="Edit Sheet",
+                    icon=ft.Icons.EDIT,
+                    on_click=lambda e, cid=c["id"]: self._start_edit_char(cid),
+                )
+            )
+            header_actions.append(
+                ft.IconButton(
+                    icon=ft.Icons.DELETE_OUTLINE,
+                    tooltip="Retire / Delete Character",
+                    on_click=lambda e, cid=c["id"]: self._delete_char(cid),
+                )
+            )
+
+        hp_controls: list[ft.Control] = [
+            stat_pill(f"HP: {hp_cur} / {hp_max}", bgcolor="#213825", text_color="#84c48d"),
+            stat_pill(f"AC: {c.get('ac', 10)}"),
+            stat_pill(f"Speed: {c.get('speed', 30)} ft"),
+            stat_pill(f"Proficiency: +{prof_bonus}"),
+        ]
+        if can_edit:
+            hp_controls.extend(
+                [
+                    ft.IconButton(
+                        icon=ft.Icons.REMOVE_CIRCLE_OUTLINE,
+                        tooltip="-1 HP",
+                        on_click=lambda e, cid=c["id"]: self._adjust_hp(cid, -1),
+                    ),
+                    ft.IconButton(
+                        icon=ft.Icons.ADD_CIRCLE_OUTLINE,
+                        tooltip="+1 HP",
+                        on_click=lambda e, cid=c["id"]: self._adjust_hp(cid, 1),
+                    ),
+                    ft.IconButton(
+                        icon=ft.Icons.LOCAL_FIRE_DEPARTMENT,
+                        tooltip="-5 HP",
+                        on_click=lambda e, cid=c["id"]: self._adjust_hp(cid, -5),
+                    ),
+                    ft.IconButton(
+                        icon=ft.Icons.HEALING,
+                        tooltip="+5 HP",
+                        on_click=lambda e, cid=c["id"]: self._adjust_hp(cid, 5),
+                    ),
+                ]
+            )
+
+        sub_line = f"Level {c.get('level', 1)} {c.get('species', 'Human')} {c.get('class_name', 'Fighter')}"
+        if c.get("subclass"):
+            sub_line += f" ({c['subclass']})"
+        if c.get("background"):
+            sub_line += f" • {c['background']}"
+
         return styled_card(
             expand=True,
             padding=18,
-            content=ft.Column(expand=True, spacing=12, controls=detail_children),
-        )
-
-    def _start_edit(self, item_id: int):
-        self.editing_id = item_id
-        self.refresh()
-        self.app_page.update()
-
-    def _cancel_edit(self):
-        self.editing_id = None
-        self.refresh()
-        self.app_page.update()
-
-    def _build_inline_edit_card(self, item: dict) -> ft.Container:
-        is_lore = self.mode == "lore"
-        primary_tf = ft.TextField(
-            label="Lore Title" if is_lore else "NPC Name",
-            value=item["title"] if is_lore else item["name"],
-            dense=True,
-        )
-        type_or_disp_dd = ft.Dropdown(
-            label="Lore Type" if is_lore else "Disposition",
-            dense=True,
-            value=(item.get("lore_type") or "Premise") if is_lore else (item.get("disposition") or "Neutral"),
-            options=(
-                [ft.dropdown.Option(k, k) for k in LORE_TYPES.keys()]
-                if is_lore
-                else [ft.dropdown.Option(k, k) for k in NPC_DISPOSITIONS.keys()]
+            content=ft.Column(
+                expand=True,
+                scroll=ft.ScrollMode.AUTO,
+                spacing=14,
+                controls=[
+                    ft.Row(
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        wrap=True,
+                        controls=[
+                            ft.Column(
+                                spacing=2,
+                                controls=[
+                                    ft.Text(c["name"], size=24, weight=ft.FontWeight.BOLD),
+                                    ft.Text(sub_line, size=13, color=TEXT_MUTED),
+                                ],
+                            ),
+                            ft.Row(spacing=8, wrap=True, controls=header_actions),
+                        ],
+                    ),
+                    ft.Row(spacing=8, wrap=True, controls=hp_controls),
+                    ft.Divider(height=1, color=BORDER_SUBTLE),
+                    ft.Text("Ability Scores", size=14, weight=ft.FontWeight.BOLD),
+                    ft.Row(spacing=10, wrap=True, controls=stat_boxes),
+                    ft.Divider(height=1, color=BORDER_SUBTLE),
+                    ft.Text("Features, Proficiencies & Notes", size=14, weight=ft.FontWeight.BOLD),
+                    ft.Container(
+                        bgcolor=BG_CANVAS,
+                        border=ft.Border.all(1, BORDER_SUBTLE),
+                        border_radius=8,
+                        padding=14,
+                        content=ft.Markdown(
+                            c.get("notes") or "*No features or backstory notes recorded yet.*",
+                            selectable=True,
+                        ),
+                    ),
+                ],
             ),
         )
-        tags_tf = ft.TextField(
-            label="Tags (comma-separated)",
-            value=item.get("tags") or "",
-            dense=True,
-        )
-        role_tf = ft.TextField(
-            label="Role / Title",
-            value=item.get("role_title") or "",
-            dense=True,
-        )
-        loc_tf = ft.TextField(
-            label="Location",
-            value=item.get("location") or "",
-            dense=True,
-        )
-        body_tf = ft.TextField(
-            label="Public Description (Markdown supported)" if is_lore else "Public Bio (Markdown supported)",
-            value=(item.get("public_body") if is_lore else item.get("public_bio")) or "",
+
+    def _start_edit_char(self, char_id: int):
+        self.editing_char_id = char_id
+        self.refresh()
+        self.app_page.update()
+
+    def _cancel_edit_char(self):
+        self.editing_char_id = None
+        self.refresh()
+        self.app_page.update()
+
+    def _build_edit_sheet(self, c: dict, users: list[dict], is_dm: bool) -> ft.Container:
+        name_tf = ft.TextField(label="Character Name", value=c["name"], dense=True)
+        species_tf = ft.TextField(label="Species", value=c.get("species") or "Human", dense=True)
+        class_tf = ft.TextField(label="Class", value=c.get("class_name") or "Fighter", dense=True)
+        subclass_tf = ft.TextField(label="Subclass", value=c.get("subclass") or "", dense=True)
+        bg_tf = ft.TextField(label="Background", value=c.get("background") or "", dense=True)
+
+        lvl_tf = ft.TextField(label="Level", value=str(c.get("level", 1)), width=95, dense=True)
+        hp_cur_tf = ft.TextField(label="Current HP", value=str(c.get("hp_current", 10)), width=110, dense=True)
+        hp_max_tf = ft.TextField(label="Max HP", value=str(c.get("hp_max", 10)), width=110, dense=True)
+        ac_tf = ft.TextField(label="AC", value=str(c.get("ac", 10)), width=95, dense=True)
+        spd_tf = ft.TextField(label="Speed", value=str(c.get("speed", 30)), width=95, dense=True)
+
+        stat_tfs = {
+            "str": ft.TextField(label="STR", value=str(c.get("str_score", 10)), width=85, dense=True),
+            "dex": ft.TextField(label="DEX", value=str(c.get("dex_score", 10)), width=85, dense=True),
+            "con": ft.TextField(label="CON", value=str(c.get("con_score", 10)), width=85, dense=True),
+            "int": ft.TextField(label="INT", value=str(c.get("int_score", 10)), width=85, dense=True),
+            "wis": ft.TextField(label="WIS", value=str(c.get("wis_score", 10)), width=85, dense=True),
+            "cha": ft.TextField(label="CHA", value=str(c.get("cha_score", 10)), width=85, dense=True),
+        }
+
+        notes_tf = ft.TextField(
+            label="Features, Spells & Backstory (Markdown)",
+            value=c.get("notes") or "",
             multiline=True,
             min_lines=5,
             max_lines=10,
         )
-        secret_tf = ft.TextField(
-            label="DM Secret Notes",
-            value=item.get("dm_secret") or "",
-            multiline=True,
-            min_lines=3,
-            max_lines=6,
-        )
 
-        def save_edits(e):
-            clean_primary = (primary_tf.value or "").strip()
-            if not clean_primary:
+        def _int_or(val: str | None, fallback: int) -> int:
+            try:
+                return int((val or "").strip())
+            except ValueError:
+                return fallback
+
+        def save_sheet(e):
+            clean_name = (name_tf.value or "").strip()
+            if not clean_name:
                 return
-            tags_clean = ", ".join(x.strip() for x in (tags_tf.value or "").split(",") if x.strip())
-
             with get_conn() as conn:
-                if is_lore:
-                    chosen_lt = type_or_disp_dd.value or "Premise"
-                    _, _, legacy_cat = LORE_TYPES.get(chosen_lt, ("#36291a", "#ffcc80", "lore"))
-                    lore_cols = {r["name"] for r in conn.execute("PRAGMA table_info(lore_entries)").fetchall()}
-                    if "name" in lore_cols:
-                        conn.execute(
-                            """
-                            UPDATE lore_entries
-                            SET name = ?, title = ?, category = ?, lore_type = ?, tags = ?, public_body = ?, dm_secret = ?
-                            WHERE id = ?
-                            """,
-                            (
-                                clean_primary,
-                                clean_primary,
-                                legacy_cat,
-                                chosen_lt,
-                                tags_clean,
-                                (body_tf.value or "").strip(),
-                                (secret_tf.value or "").strip(),
-                                item["id"],
-                            ),
-                        )
-                    else:
-                        conn.execute(
-                            """
-                            UPDATE lore_entries
-                            SET title = ?, category = ?, lore_type = ?, tags = ?, public_body = ?, dm_secret = ?
-                            WHERE id = ?
-                            """,
-                            (
-                                clean_primary,
-                                legacy_cat,
-                                chosen_lt,
-                                tags_clean,
-                                (body_tf.value or "").strip(),
-                                (secret_tf.value or "").strip(),
-                                item["id"],
-                            ),
-                        )
-                else:
-                    conn.execute(
-                        """
-                        UPDATE npc_entries
-                        SET name = ?, role_title = ?, location = ?, disposition = ?, tags = ?, public_bio = ?, dm_secret = ?
-                        WHERE id = ?
-                        """,
-                        (
-                            clean_primary,
-                            (role_tf.value or "").strip(),
-                            (loc_tf.value or "").strip(),
-                            type_or_disp_dd.value or "Neutral",
-                            tags_clean,
-                            (body_tf.value or "").strip(),
-                            (secret_tf.value or "").strip(),
-                            item["id"],
-                        ),
-                    )
-            self.editing_id = None
-            self.broadcast({"topic": "lore_updated"})
-
-        edit_fields: list[ft.Control] = [
-            ft.Row(
-                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-                controls=[
-                    ft.Text("Edit Entry", size=18, weight=ft.FontWeight.BOLD),
-                    ft.Row(
-                        spacing=8,
-                        controls=[
-                            ft.OutlinedButton(content="Cancel", on_click=lambda e: self._cancel_edit()),
-                            ft.Button(content="Save Changes", icon=ft.Icons.SAVE, on_click=save_edits),
-                        ],
+                conn.execute(
+                    """
+                    UPDATE characters
+                    SET name = ?, species = ?, class_name = ?, subclass = ?, background = ?,
+                        level = ?, hp_current = ?, hp_max = ?, ac = ?, speed = ?,
+                        str_score = ?, dex_score = ?, con_score = ?, int_score = ?, wis_score = ?, cha_score = ?,
+                        notes = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        clean_name,
+                        (species_tf.value or "Human").strip(),
+                        (class_tf.value or "Fighter").strip(),
+                        (subclass_tf.value or "").strip(),
+                        (bg_tf.value or "").strip(),
+                        max(1, min(20, _int_or(lvl_tf.value, 1))),
+                        max(0, _int_or(hp_cur_tf.value, 10)),
+                        max(1, _int_or(hp_max_tf.value, 10)),
+                        max(1, _int_or(ac_tf.value, 10)),
+                        max(0, _int_or(spd_tf.value, 30)),
+                        max(1, min(30, _int_or(stat_tfs["str"].value, 10))),
+                        max(1, min(30, _int_or(stat_tfs["dex"].value, 10))),
+                        max(1, min(30, _int_or(stat_tfs["con"].value, 10))),
+                        max(1, min(30, _int_or(stat_tfs["int"].value, 10))),
+                        max(1, min(30, _int_or(stat_tfs["wis"].value, 10))),
+                        max(1, min(30, _int_or(stat_tfs["cha"].value, 10))),
+                        (notes_tf.value or "").strip(),
+                        c["id"],
                     ),
-                ],
-            ),
-            primary_tf,
-            ft.Row(spacing=10, wrap=True, controls=[type_or_disp_dd, tags_tf]),
-        ]
-        if not is_lore:
-            edit_fields.append(ft.Row(spacing=10, wrap=True, controls=[role_tf, loc_tf]))
-        edit_fields.extend([body_tf, secret_tf])
+                )
+            self.editing_char_id = None
+            self.broadcast({"topic": "characters_updated"})
 
         return styled_card(
             expand=True,
             padding=18,
-            content=ft.Column(expand=True, scroll=ft.ScrollMode.AUTO, spacing=10, controls=edit_fields),
-        )
-
-    def _build_dm_form(self):
-        is_lore = self.mode == "lore"
-        name_or_title = ft.TextField(
-            label="Lore Title" if is_lore else "NPC Name",
-            dense=True,
-        )
-        cat_or_disp = ft.Dropdown(
-            label="Lore Type (Color-Coded)" if is_lore else "Disposition",
-            dense=True,
-            value="Premise" if is_lore else "Neutral",
-            options=(
-                [ft.dropdown.Option(k, k) for k in LORE_TYPES.keys()]
-                if is_lore
-                else [ft.dropdown.Option(k, k) for k in NPC_DISPOSITIONS.keys()]
+            content=ft.Column(
+                expand=True,
+                scroll=ft.ScrollMode.AUTO,
+                spacing=10,
+                controls=[
+                    ft.Row(
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        controls=[
+                            ft.Text("Edit Character Sheet", size=18, weight=ft.FontWeight.BOLD),
+                            ft.Row(
+                                spacing=8,
+                                controls=[
+                                    ft.OutlinedButton(content="Cancel", on_click=lambda e: self._cancel_edit_char()),
+                                    ft.Button(content="Save Sheet", icon=ft.Icons.SAVE, on_click=save_sheet),
+                                ],
+                            ),
+                        ],
+                    ),
+                    ft.Row(spacing=10, wrap=True, controls=[name_tf, species_tf, class_tf]),
+                    ft.Row(spacing=10, wrap=True, controls=[subclass_tf, bg_tf]),
+                    ft.Row(spacing=10, wrap=True, controls=[lvl_tf, hp_cur_tf, hp_max_tf, ac_tf, spd_tf]),
+                    ft.Row(spacing=8, wrap=True, controls=list(stat_tfs.values())),
+                    notes_tf,
+                ],
             ),
         )
-        extra_1 = ft.TextField(
-            label="Tags (comma-separated)",
-            hint_text="e.g. guild, ancient, moss-fen",
+
+    def _step_forge_stat(self, key: str, delta: int):
+        cur = self.forge_scores.get(key, 8)
+        nxt = cur + delta
+        if nxt < 8 or nxt > 15:
+            return
+        trial = dict(self.forge_scores)
+        trial[key] = nxt
+        if _calc_point_buy_spent(trial) > MAX_POINT_BUY_BUDGET:
+            return
+        self.forge_scores = trial
+        self.refresh()
+        self.app_page.update()
+
+    def _reset_forge(self):
+        self.forge_scores = {"str": 8, "dex": 8, "con": 8, "int": 8, "wis": 8, "cha": 8}
+        self.refresh()
+        self.app_page.update()
+
+    def _build_forge_view(self) -> ft.Control:
+        spent = _calc_point_buy_spent(self.forge_scores)
+        remaining = MAX_POINT_BUY_BUDGET - spent
+        users = self._fetch_users()
+        is_dm = self.user.get("role") == "dm"
+
+        name_tf = ft.TextField(label="Hero Name", hint_text="e.g. Thalion Mossblade", width=250, dense=True)
+        species_dd = ft.Dropdown(
+            label="Species",
+            value="Human",
+            width=180,
             dense=True,
+            options=[ft.dropdown.Option(s, s) for s in DND_SPECIES],
         )
-        extra_2 = ft.TextField(
-            label="Role / Title",
+        class_dd = ft.Dropdown(
+            label="Class",
+            value="Fighter",
+            width=180,
             dense=True,
+            options=[ft.dropdown.Option(cl, cl) for cl in DND_CLASSES],
         )
-        extra_3 = ft.TextField(
-            label="Current Location",
+        subclass_tf = ft.TextField(label="Subclass (optional)", width=200, dense=True)
+        bg_tf = ft.TextField(label="Background", hint_text="e.g. Sage, Outlander", width=200, dense=True)
+        lvl_tf = ft.TextField(label="Starting Level", value="1", width=130, dense=True)
+        hp_tf = ft.TextField(label="Max HP", value="12", width=120, dense=True)
+        ac_tf = ft.TextField(label="Armor Class (AC)", value="14", width=140, dense=True)
+        spd_tf = ft.TextField(label="Speed (ft)", value="30", width=120, dense=True)
+
+        default_owner = "unassigned" if is_dm else str(self.user.get("id"))
+        owner_dd = ft.Dropdown(
+            label="Assign to Player",
+            value=default_owner,
+            width=220,
             dense=True,
+            options=[ft.dropdown.Option("unassigned", "Unassigned")]
+            + [ft.dropdown.Option(str(u["id"]), f"{u['username']} ({u['role']})") for u in users],
         )
-        public_in = ft.TextField(
-            label="Public Description (Markdown)" if is_lore else "Public Bio & Appearance (Markdown)",
+
+        notes_tf = ft.TextField(
+            label="Starting Gear, Features & Backstory",
             multiline=True,
             min_lines=3,
-            max_lines=5,
+            max_lines=6,
         )
-        secret_in = ft.TextField(
-            label="DM Secret Notes (Hidden from players)",
-            multiline=True,
-            min_lines=2,
-            max_lines=4,
-        )
-        reveal_cb = ft.Checkbox(label="Reveal to Party immediately", value=True)
-        err_lbl = ft.Text("", size=12, color="#d9534f")
+        err_lbl = ft.Text("", size=12, color="#f28b82")
 
-        def save_new_entry(e):
-            primary = (name_or_title.value or "").strip()
-            if not primary:
-                err_lbl.value = "Name or title is required."
+        stat_rows: list[ft.Control] = []
+        labels = [
+            ("str", "Strength"),
+            ("dex", "Dexterity"),
+            ("con", "Constitution"),
+            ("int", "Intelligence"),
+            ("wis", "Wisdom"),
+            ("cha", "Charisma"),
+        ]
+        for key, full_name in labels:
+            sc = self.forge_scores[key]
+            cost = POINT_BUY_COSTS[sc]
+            can_dec = sc > 8
+            trial_inc = dict(self.forge_scores)
+            trial_inc[key] = sc + 1
+            can_inc = sc < 15 and _calc_point_buy_spent(trial_inc) <= MAX_POINT_BUY_BUDGET
+
+            stat_rows.append(
+                ft.Container(
+                    bgcolor=BG_ELEVATED,
+                    border=ft.Border.all(1, BORDER_SUBTLE),
+                    border_radius=8,
+                    padding=10,
+                    content=ft.Row(
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        controls=[
+                            ft.Column(
+                                spacing=2,
+                                controls=[
+                                    ft.Text(full_name, size=14, weight=ft.FontWeight.BOLD),
+                                    ft.Text(f"Point Cost: {cost} pts • Modifier: {_fmt_mod(sc)}", size=12, color=TEXT_MUTED),
+                                ],
+                            ),
+                            ft.Row(
+                                spacing=8,
+                                controls=[
+                                    ft.IconButton(
+                                        icon=ft.Icons.REMOVE,
+                                        disabled=not can_dec,
+                                        on_click=lambda e, k=key: self._step_forge_stat(k, -1),
+                                    ),
+                                    ft.Text(str(sc), size=18, weight=ft.FontWeight.BOLD, width=28, text_align=ft.TextAlign.CENTER),
+                                    ft.IconButton(
+                                        icon=ft.Icons.ADD,
+                                        disabled=not can_inc,
+                                        on_click=lambda e, k=key: self._step_forge_stat(k, 1),
+                                    ),
+                                ],
+                            ),
+                        ],
+                    ),
+                )
+            )
+
+        def create_character(e):
+            cname = (name_tf.value or "").strip()
+            if not cname:
+                err_lbl.value = "Character name is required."
                 self.app_page.update()
                 return
 
-            tags_clean = ", ".join(x.strip() for x in (extra_1.value or "").split(",") if x.strip())
-            rev_int = 1 if reveal_cb.value else 0
+            try:
+                lvl_val = max(1, min(20, int((lvl_tf.value or "1").strip())))
+            except ValueError:
+                lvl_val = 1
+            try:
+                hp_val = max(1, int((hp_tf.value or "10").strip()))
+            except ValueError:
+                hp_val = 10
+            try:
+                ac_val = max(1, int((ac_tf.value or "10").strip()))
+            except ValueError:
+                ac_val = 10
+            try:
+                spd_val = max(0, int((spd_tf.value or "30").strip()))
+            except ValueError:
+                spd_val = 30
+
+            owner_id = (
+                None
+                if (owner_dd.value in (None, "unassigned"))
+                else int(owner_dd.value)
+            )
+            if not is_dm:
+                owner_id = self.user.get("id")
 
             with get_conn() as conn:
-                if is_lore:
-                    chosen_lt = cat_or_disp.value or "Premise"
-                    _, _, legacy_cat = LORE_TYPES.get(chosen_lt, ("#36291a", "#ffcc80", "lore"))
-                    lore_table_cols = {r["name"] for r in conn.execute("PRAGMA table_info(lore_entries)").fetchall()}
-                    if "name" in lore_table_cols:
-                        cur = conn.execute(
-                            """
-                            INSERT INTO lore_entries (name, title, category, lore_type, tags, public_body, dm_secret, revealed)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                            """,
-                            (
-                                primary,
-                                primary,
-                                legacy_cat,
-                                chosen_lt,
-                                tags_clean,
-                                (public_in.value or "").strip(),
-                                (secret_in.value or "").strip(),
-                                rev_int,
-                            ),
-                        )
-                    else:
-                        cur = conn.execute(
-                            """
-                            INSERT INTO lore_entries (title, category, lore_type, tags, public_body, dm_secret, revealed)
-                            VALUES (?, ?, ?, ?, ?, ?, ?)
-                            """,
-                            (
-                                primary,
-                                legacy_cat,
-                                chosen_lt,
-                                tags_clean,
-                                (public_in.value or "").strip(),
-                                (secret_in.value or "").strip(),
-                                rev_int,
-                            ),
-                        )
-                    self.selected_id = cur.lastrowid
-                else:
-                    cur = conn.execute(
-                        """
-                        INSERT INTO npc_entries (name, role_title, location, disposition, tags, public_bio, dm_secret, revealed)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            primary,
-                            (extra_2.value or "").strip(),
-                            (extra_3.value or "").strip(),
-                            cat_or_disp.value or "Neutral",
-                            tags_clean,
-                            (public_in.value or "").strip(),
-                            (secret_in.value or "").strip(),
-                            rev_int,
-                        ),
+                cur = conn.execute(
+                    """
+                    INSERT INTO characters (
+                        user_id, name, species, class_name, subclass, level,
+                        hp_current, hp_max, ac, speed,
+                        str_score, dex_score, con_score, int_score, wis_score, cha_score,
+                        background, notes, status
                     )
-                    self.selected_id = cur.lastrowid
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active')
+                    """,
+                    (
+                        owner_id,
+                        cname,
+                        species_dd.value or "Human",
+                        class_dd.value or "Fighter",
+                        (subclass_tf.value or "").strip(),
+                        lvl_val,
+                        hp_val,
+                        hp_val,
+                        ac_val,
+                        spd_val,
+                        self.forge_scores["str"],
+                        self.forge_scores["dex"],
+                        self.forge_scores["con"],
+                        self.forge_scores["int"],
+                        self.forge_scores["wis"],
+                        self.forge_scores["cha"],
+                        (bg_tf.value or "").strip(),
+                        (notes_tf.value or "").strip(),
+                    ),
+                )
+                self.selected_char_id = cur.lastrowid
 
-            self.broadcast({"topic": "lore_updated"})
+            self.forge_scores = {"str": 8, "dex": 8, "con": 8, "int": 8, "wis": 8, "cha": 8}
+            self.mode = "roster"
+            self.broadcast({"topic": "characters_updated"})
 
-        form_fields: list[ft.Control] = [
-            ft.Text(
-                f"Create {'Lore Codex Entry' if is_lore else 'NPC'}",
-                size=16,
-                weight=ft.FontWeight.BOLD,
-            ),
-            name_or_title,
-            cat_or_disp,
-            extra_1,
-        ]
-        if not is_lore:
-            form_fields.extend([extra_2, extra_3])
-        form_fields.extend(
-            [
-                public_in,
-                secret_in,
-                reveal_cb,
-                err_lbl,
-                ft.Button(content="Save Entry", icon=ft.Icons.ADD, on_click=save_new_entry),
-            ]
-        )
+        budget_color = "#84c48d" if remaining == 0 else "#ffcc80"
 
-        self.form_container.content = styled_card(
+        return styled_card(
             expand=True,
-            padding=16,
-            content=ft.Column(expand=True, scroll=ft.ScrollMode.AUTO, spacing=10, controls=form_fields),
+            padding=18,
+            content=ft.Column(
+                expand=True,
+                scroll=ft.ScrollMode.AUTO,
+                spacing=12,
+                controls=[
+                    ft.Row(
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        wrap=True,
+                        controls=[
+                            ft.Column(
+                                spacing=2,
+                                controls=[
+                                    ft.Text("27-Point Buy Character Forge", size=20, weight=ft.FontWeight.BOLD),
+                                    ft.Text(
+                                        "Base scores range from 8 to 15 before species or feat bonuses.",
+                                        size=12,
+                                        color=TEXT_MUTED,
+                                    ),
+                                ],
+                            ),
+                            ft.Row(
+                                spacing=8,
+                                controls=[
+                                    stat_pill(
+                                        f"Points Remaining: {remaining} / {MAX_POINT_BUY_BUDGET}",
+                                        bgcolor="#213825",
+                                        text_color=budget_color,
+                                    ),
+                                    ft.OutlinedButton(
+                                        content="Reset Scores",
+                                        icon=ft.Icons.REFRESH,
+                                        on_click=lambda e: self._reset_forge(),
+                                    ),
+                                ],
+                            ),
+                        ],
+                    ),
+                    ft.Row(spacing=10, wrap=True, controls=[name_tf, species_dd, class_dd, subclass_tf]),
+                    ft.Row(spacing=10, wrap=True, controls=[bg_tf, lvl_tf, hp_tf, ac_tf, spd_tf] + ([owner_dd] if is_dm else [])),
+                    ft.Column(spacing=8, controls=stat_rows),
+                    notes_tf,
+                    err_lbl,
+                    ft.Row(
+                        spacing=10,
+                        controls=[
+                            ft.Button(
+                                content="Forge Character",
+                                icon=ft.Icons.CHECK_CIRCLE,
+                                on_click=create_character,
+                            ),
+                            ft.OutlinedButton(
+                                content="Back to Roster",
+                                on_click=lambda e: self._switch_mode("roster"),
+                            ),
+                        ],
+                    ),
+                ],
+            ),
         )

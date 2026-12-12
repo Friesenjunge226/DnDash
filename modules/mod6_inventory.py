@@ -506,7 +506,7 @@ class InventoryModule(ft.Column):
                 dense=True,
                 tooltip="Move item",
                 options=transfer_options,
-                on_change=lambda e, iid=it["id"]: self._transfer_item(iid, e.control.value or "stash", holder_map),
+                on_select=lambda e, iid=it["id"]: self._transfer_item(iid, e.control.value or "stash", holder_map),
             )
 
             row_actions: list[ft.Control] = []

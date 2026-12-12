@@ -1,14 +1,12 @@
-from dataclasses import dataclass, field
 import hashlib
-import importlib
-import inspect
-import pkgutil
-import socket
+import os
+import secrets
+from dataclasses import dataclass
+from pathlib import Path
 import flet as ft
 
-from core.database import ensure_db_ready, get_conn
+from core.database import get_conn, init_db
 from core.theme import (
-    ACCENT_MOSS,
     BG_CANVAS,
     BG_ELEVATED,
     BORDER_SUBTLE,
@@ -18,295 +16,488 @@ from core.theme import (
     styled_card,
 )
 from modules.mod1_characters import CharactersModule
+from modules.mod2_scene import SceneModule
+from modules.mod3_quests import QuestsModule
+from modules.mod4_notebooks import NotebooksModule
 from modules.mod5_lore import LoreNpcModule
 from modules.mod6_inventory import InventoryModule
+from modules.mod7_srd import SrdRulebookModule
+from modules.mod8_die import DiceTrayModule
+
+BASE_DIR = Path(__file__).resolve().parent
+MAPS_DIR = BASE_DIR / "maps"
+MAPS_DIR.mkdir(parents=True, exist_ok=True)
 
 
-@dataclass
+@dataclass(frozen=True)
 class ModuleSpec:
     key: str
+    state_key: str
     title: str
     icon: str
     module_class: type
-    order: int = 100
-    dm_only: bool = False
-    pubsub_topics: tuple[str, ...] = ()
+    topics: tuple[str, ...]
 
 
-def _hash_password(password: str, salt: str = "dnd_salt_v1") -> str:
-    return hashlib.sha256(f"{salt}:{password}".encode("utf-8")).hexdigest()
+MODULE_SPECS: tuple[ModuleSpec, ...] = (
+    ModuleSpec("characters", "chars_module", "Characters", ft.Icons.PERSON, CharactersModule, ("characters_updated",)),
+    ModuleSpec("scene", "scene_module", "Maps & Scene", ft.Icons.MAP, SceneModule, ("scene_updated", "maps_updated")),
+    ModuleSpec("quests", "quests_module", "Quests", ft.Icons.ASSIGNMENT, QuestsModule, ("quests_updated",)),
+    ModuleSpec("notebooks", "notebooks_module", "Notebooks", ft.Icons.BOOK, NotebooksModule, ("notebooks_updated",)),
+    ModuleSpec("lore", "lore_module", "Lore & NPCs", ft.Icons.AUTO_STORIES, LoreNpcModule, ("lore_updated", "npc_updated")),
+    ModuleSpec("inventory", "inventory_module", "Inventory", ft.Icons.BACKPACK, InventoryModule, ("inventory_updated", "triage_updated")),
+    ModuleSpec("srd", "srd_module", "SRD Rules", ft.Icons.MENU_BOOK, SrdRulebookModule, ("srd_updated",)),
+    ModuleSpec("dice", "dice_module", "Dice Tray", ft.Icons.CASINO, DiceTrayModule, ("dice_updated",)),
+)
 
 
-def _ensure_users_table() -> None:
+def _hash_pin(pin: str, salt: str | None = None) -> tuple[str, str]:
+    if not pin:
+        return "", ""
+    use_salt = salt or secrets.token_hex(8)
+    digest = hashlib.pbkdf2_hmac("sha256", pin.encode("utf-8"), use_salt.encode("utf-8"), 100_000).hex()
+    return use_salt, digest
+
+
+def _verify_pin(pin: str, stored_hash: str | None, salt: str | None) -> bool:
+    if not stored_hash:
+        return True
+    if not pin:
+        return False
+    if salt:
+        _, candidate = _hash_pin(pin, salt)
+        return secrets.compare_digest(candidate, stored_hash)
+    return secrets.compare_digest(pin, stored_hash)
+
+
+def _ensure_users_schema() -> None:
     with get_conn() as conn:
         conn.execute(
             """
             CREATE TABLE IF NOT EXISTS users (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 username TEXT UNIQUE NOT NULL,
-                password_hash TEXT NOT NULL,
-                role TEXT NOT NULL DEFAULT 'player'
+                role TEXT NOT NULL DEFAULT 'player',
+                pin_hash TEXT NOT NULL DEFAULT '',
+                pin_salt TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             )
             """
         )
         cols = {r["name"] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
         if "role" not in cols:
             conn.execute("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'player'")
+        if "pin_hash" not in cols:
+            conn.execute("ALTER TABLE users ADD COLUMN pin_hash TEXT NOT NULL DEFAULT ''")
+        if "pin_salt" not in cols:
+            conn.execute("ALTER TABLE users ADD COLUMN pin_salt TEXT NOT NULL DEFAULT ''")
 
 
-def _optional_import(module_path: str, attr_name: str):
+def _authenticate_or_register(username: str, secret: str, role_choice: str) -> tuple[dict | None, str]:
+    uname = username.strip()
+    if not uname:
+        return None, "Please enter a username or character name."
+
+    role_norm = "dm" if role_choice.strip().lower() == "dm" else "player"
+
+    with get_conn() as conn:
+        row = conn.execute("SELECT * FROM users WHERE LOWER(username) = LOWER(?)", (uname,)).fetchone()
+        if row:
+            user_dict = dict(row)
+            pin_hash = user_dict.get("pin_hash") or ""
+            pin_salt = user_dict.get("pin_salt") or ""
+            if _verify_pin(secret, pin_hash, pin_salt):
+                return user_dict, ""
+            return None, "Incorrect Passphrase / PIN for this existing account."
+
+        # Register new account
+        salt, digest = _hash_pin(secret) if secret else ("", "")
+        conn.execute(
+            "INSERT INTO users (username, role, pin_hash, pin_salt) VALUES (?, ?, ?, ?)",
+            (uname, role_norm, digest, salt),
+        )
+        created = conn.execute("SELECT * FROM users WHERE LOWER(username) = LOWER(?)", (uname,)).fetchone()
+        return (dict(created), "") if created else (None, "Could not create account.")
+
+
+def _fetch_existing_accounts() -> list[dict]:
     try:
-        mod = importlib.import_module(module_path)
-        return getattr(mod, attr_name, None)
+        with get_conn() as conn:
+            cols = {r["name"] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
+            role_expr = "role" if "role" in cols else "'player' AS role"
+            rows = conn.execute(
+                f"""
+                SELECT id, username, {role_expr}
+                FROM users
+                ORDER BY CASE WHEN {role_expr} = 'dm' THEN 0 ELSE 1 END, username ASC
+                """
+            ).fetchall()
+            return [dict(r) for r in rows]
     except Exception:
-        return None
+        return []
 
 
-def discover_modules() -> list[ModuleSpec]:
-    """
-    Combines explicit core/known module specs with any extra modules found under
-    `modules/` that declare `MODULE_SPEC`, `register_module()`, or a `*Module` class.
-    """
-    specs_by_key: dict[str, ModuleSpec] = {}
+def _resolve_target_state_keys(topic: str, state: dict) -> list[str]:
+    if not topic:
+        return []
 
-    # 1. Explicit baseline specs (order 1..6)
-    baseline: list[ModuleSpec] = [
-        ModuleSpec(
-            key="characters",
-            title="Characters",
-            icon=ft.Icons.GROUPS,
-            module_class=CharactersModule,
-            order=10,
-            pubsub_topics=("characters_updated",),
-        ),
-    ]
+    matched: list[str] = []
+    for spec in MODULE_SPECS:
+        if topic in spec.topics:
+            matched.append(spec.state_key)
 
-    # Optional Modules 2, 3, 4 if already present in `modules/`
-    env_cls = _optional_import("modules.mod2_environment", "EnvironmentModule")
-    if env_cls:
-        baseline.append(
-            ModuleSpec(
-                key="environment",
-                title="Environment & Maps",
-                icon=ft.Icons.MAP,
-                module_class=env_cls,
-                order=20,
-                pubsub_topics=("environment_updated", "maps_updated", "scenes_updated"),
-            )
-        )
+    if not matched:
+        prefix = topic.removesuffix("_updated").removesuffix("_changed").removesuffix("_refresh")
+        for key in state:
+            if key.endswith("_module") and prefix and key.startswith(prefix):
+                matched.append(key)
 
-    quests_cls = _optional_import("modules.mod3_quests", "QuestsModule")
-    if quests_cls:
-        baseline.append(
-            ModuleSpec(
-                key="quests",
-                title="Quests",
-                icon=ft.Icons.ASSIGNMENT,
-                module_class=quests_cls,
-                order=30,
-                pubsub_topics=("quests_updated",),
-            )
-        )
-
-    notebooks_cls = _optional_import("modules.mod4_notebooks", "NotebooksModule")
-    if notebooks_cls:
-        baseline.append(
-            ModuleSpec(
-                key="notebooks",
-                title="Notebooks",
-                icon=ft.Icons.EDIT_NOTE,
-                module_class=notebooks_cls,
-                order=40,
-                pubsub_topics=("notebooks_updated",),
-            )
-        )
-
-    baseline.extend(
-        [
-            ModuleSpec(
-                key="lore",
-                title="Lore & NPCs",
-                icon=ft.Icons.AUTO_STORIES,
-                module_class=LoreNpcModule,
-                order=50,
-                pubsub_topics=("lore_updated", "npcs_updated"),
-            ),
-            ModuleSpec(
-                key="inventory",
-                title="Inventory & Loot",
-                icon=ft.Icons.BACKPACK,
-                module_class=InventoryModule,
-                order=60,
-                pubsub_topics=("inventory_updated", "loot_updated"),
-            ),
-        ]
-    )
-
-    for spec in baseline:
-        specs_by_key[spec.key] = spec
-
-    # 2. Auto-discover any additional modules in `modules/` (e.g., mod7_srd.py, mod8_dice.py, mod9_addons.py)
-    import modules as modules_pkg
-
-    for _, name, is_pkg in pkgutil.iter_modules(modules_pkg.__path__):
-        if is_pkg or name.startswith("_"):
-            continue
-        full_name = f"modules.{name}"
-        try:
-            py_mod = importlib.import_module(full_name)
-        except Exception:
-            continue
-
-        discovered: ModuleSpec | None = None
-        if hasattr(py_mod, "register_module") and callable(py_mod.register_module):
-            res = py_mod.register_module()
-            if isinstance(res, ModuleSpec):
-                discovered = res
-            elif isinstance(res, dict) and res.get("module_class"):
-                discovered = ModuleSpec(
-                    key=res.get("key", name),
-                    title=res.get("title", name.replace("_", " ").title()),
-                    icon=res.get("icon", ft.Icons.EXTENSION),
-                    module_class=res["module_class"],
-                    order=int(res.get("order", 90)),
-                    dm_only=bool(res.get("dm_only", False)),
-                    pubsub_topics=tuple(res.get("pubsub_topics", ())),
-                )
-        elif hasattr(py_mod, "MODULE_SPEC") and isinstance(py_mod.MODULE_SPEC, ModuleSpec):
-            discovered = py_mod.MODULE_SPEC
-        else:
-            for attr_name, obj in inspect.getmembers(py_mod, inspect.isclass):
-                if attr_name.endswith("Module") and obj.__module__ == full_name:
-                    meta = getattr(py_mod, "MODULE_META", {}) or {}
-                    mod_key = meta.get("key") or name.removeprefix("mod").split("_", 1)[-1]
-                    discovered = ModuleSpec(
-                        key=mod_key,
-                        title=meta.get("title") or attr_name.removesuffix("Module"),
-                        icon=meta.get("icon") or ft.Icons.EXTENSION,
-                        module_class=obj,
-                        order=int(meta.get("order", 90)),
-                        dm_only=bool(meta.get("dm_only", False)),
-                        pubsub_topics=tuple(meta.get("pubsub_topics", (f"{mod_key}_updated",))),
-                    )
-                    break
-
-        if discovered and discovered.key not in specs_by_key:
-            specs_by_key[discovered.key] = discovered
-
-    return sorted(specs_by_key.values(), key=lambda s: (s.order, s.title))
-
-
-def _is_port_in_use(host: str, port: int) -> bool:
-    check_host = "127.0.0.1" if host in ("0.0.0.0", "") else host
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.settimeout(0.25)
-        return sock.connect_ex((check_host, port)) == 0
+    return matched
 
 
 def main(page: ft.Page):
     page.title = "D&D 5e Campaign Dashboard — Slate & Moss"
-    apply_theme(page)
-    ensure_db_ready()
-    _ensure_users_table()
+    init_db()
+    _ensure_users_schema()
 
-    specs = discover_modules()
+    theme_mode_box = {"mode": "slate_moss"}
+    apply_theme(page)
 
     state: dict = {
         "user": None,
-        "specs": specs,
-        "instances": {s.key: None for s in specs},
+        "active_tab_index": 0,
     }
+    for spec in MODULE_SPECS:
+        state[spec.state_key] = None
 
-    def broadcast(payload: dict):
-        page.pubsub.send_all(payload)
+    def _schedule_focus(ctrl: ft.Control):
+        fn = getattr(ctrl, "focus", None)
+        if callable(fn):
+            res = fn()
+            if hasattr(res, "__await__"):
+                async def _run():
+                    await res
 
-    def on_pubsub_message(message):
-        if not isinstance(message, dict):
-            return
-        topic = message.get("topic")
-        if not topic:
-            return
+                page.run_task(_run)
 
-        updated = False
-        for spec in state["specs"]:
-            inst = state["instances"].get(spec.key)
-            if inst is None:
+    def _refresh_modules_for_topic(topic: str) -> bool:
+        keys = _resolve_target_state_keys(topic, state)
+        any_refreshed = False
+        for key in keys:
+            mod = state.get(key)
+            if mod is None:
                 continue
-            matched = topic in spec.pubsub_topics or topic == f"{spec.key}_updated"
-            if matched and hasattr(inst, "refresh") and callable(inst.refresh):
-                inst.refresh()
-                updated = True
+            refresh_fn = getattr(mod, "refresh", None)
+            if callable(refresh_fn):
+                refresh_fn()
+                any_refreshed = True
+        return any_refreshed
 
-        if updated:
+    def broadcast(msg: dict):
+        if isinstance(msg, dict) and msg.get("topic"):
+            _refresh_modules_for_topic(str(msg["topic"]))
+        page.pubsub.send_all(msg)
+        page.update()
+
+    def on_pubsub_message(msg):
+        if not isinstance(msg, dict):
+            return
+        topic = msg.get("topic")
+        if topic == "theme_changed":
+            new_mode = msg.get("mode") or theme_mode_box["mode"]
+            theme_mode_box["mode"] = new_mode
+            apply_theme(page)
+            page.update()
+            return
+
+        if topic and _refresh_modules_for_topic(str(topic)):
             page.update()
 
     page.pubsub.subscribe(on_pubsub_message)
 
     def on_keyboard(e: ft.KeyboardEvent):
-        if e.ctrl and e.shift and (e.key or "").upper() == "T":
+        if e.key.lower() == "t" and (e.ctrl or e.meta) and e.shift:
+            next_mode = "obsidian" if theme_mode_box["mode"] == "slate_moss" else "slate_moss"
+            theme_mode_box["mode"] = next_mode
             apply_theme(page)
-            for inst in state["instances"].values():
-                if inst is not None and hasattr(inst, "refresh") and callable(inst.refresh):
-                    inst.refresh()
-            page.update()
+            broadcast({"topic": "theme_changed", "mode": next_mode})
 
     page.on_keyboard_event = on_keyboard
 
+    def show_login():
+        state["user"] = None
+        for spec in MODULE_SPECS:
+            state[spec.state_key] = None
+
+        error_banner = ft.Container(
+            visible=False,
+            bgcolor="#361b1b",
+            border=ft.Border.all(1, "#a84444"),
+            border_radius=8,
+            padding=10,
+            content=ft.Row(
+                spacing=8,
+                controls=[
+                    ft.Icon(ft.Icons.ERROR_OUTLINE, size=18, color="#f28b82"),
+                    ft.Text("", size=12, color="#f28b82", expand=True),
+                ],
+            ),
+        )
+
+        user_tf = ft.TextField(
+            label="Username or Character Name",
+            value="dm",
+            prefix_icon=ft.Icons.PERSON_OUTLINE,
+            dense=True,
+            autofocus=True,
+        )
+        pass_tf = ft.TextField(
+            label="Passphrase / PIN",
+            prefix_icon=ft.Icons.LOCK_OUTLINE,
+            password=True,
+            can_reveal_password=True,
+            dense=True,
+        )
+        role_dd = ft.Dropdown(
+            label="Role (when registering a new account)",
+            value="Player",
+            dense=True,
+            options=[
+                ft.dropdown.Option("Player", "Player"),
+                ft.dropdown.Option("DM", "DM"),
+            ],
+        )
+
+        def set_error(msg: str):
+            lbl: ft.Text = error_banner.content.controls[1]  # type: ignore[union-attr]
+            lbl.value = msg
+            error_banner.visible = True
+            page.update()
+
+        def do_login(e=None):
+            u_val = (user_tf.value or "").strip()
+            p_val = (pass_tf.value or "").strip()
+            r_val = (role_dd.value or "Player").strip()
+            user_obj, err = _authenticate_or_register(u_val, p_val, r_val)
+            if not user_obj:
+                set_error(err or "Unable to sign in.")
+                return
+            error_banner.visible = False
+            show_dashboard(user_obj)
+
+        user_tf.on_submit = do_login
+        pass_tf.on_submit = do_login
+
+        def quick_fill(name: str, default_role: str | None = None):
+            user_tf.value = name
+            if default_role:
+                role_dd.value = "DM" if default_role.lower() == "dm" else "Player"
+            pass_tf.value = ""
+            error_banner.visible = False
+            page.update()
+            _schedule_focus(pass_tf)
+
+        quick_seat_bar = ft.Row(
+            spacing=6,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            controls=[
+                ft.Text("Quick seat:", size=11, color=TEXT_MUTED),
+                ft.Button(
+                    content="DM Seat",
+                    bgcolor="#213825",
+                    color="#84c48d",
+                    on_click=lambda e: quick_fill("dm", "dm"),
+                ),
+                ft.OutlinedButton(
+                    content="Player 1",
+                    on_click=lambda e: quick_fill("player1", "player"),
+                ),
+                ft.OutlinedButton(
+                    content="Player 2",
+                    on_click=lambda e: quick_fill("player2", "player"),
+                ),
+            ],
+        )
+
+        accounts = _fetch_existing_accounts()
+        account_items: list[ft.Control] = []
+        if not accounts:
+            account_items.append(
+                ft.Text(
+                    "No saved accounts yet — enter a name above and click Enter Table.",
+                    size=11,
+                    color=TEXT_MUTED,
+                    italic=True,
+                )
+            )
+        else:
+            for acc in accounts:
+                acc_role = (acc.get("role") or "player").lower()
+                is_dm_acc = acc_role == "dm"
+                account_items.append(
+                    ft.Container(
+                        bgcolor=BG_ELEVATED,
+                        border=ft.Border.all(1, BORDER_SUBTLE),
+                        border_radius=6,
+                        padding=ft.Padding.symmetric(horizontal=10, vertical=6),
+                        on_click=lambda e, uname=acc["username"], r=acc_role: quick_fill(uname, r),
+                        content=ft.Row(
+                            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                            controls=[
+                                ft.Row(
+                                    spacing=8,
+                                    controls=[
+                                        ft.Icon(
+                                            ft.Icons.SHIELD if is_dm_acc else ft.Icons.PERSON,
+                                            size=15,
+                                            color="#84c48d" if is_dm_acc else TEXT_MUTED,
+                                        ),
+                                        ft.Text(acc["username"], size=12, weight=ft.FontWeight.BOLD),
+                                    ],
+                                ),
+                                stat_pill(
+                                    "DM" if is_dm_acc else "PLAYER",
+                                    bgcolor="#213825" if is_dm_acc else BG_CANVAS,
+                                    text_color="#84c48d" if is_dm_acc else TEXT_MUTED,
+                                ),
+                            ],
+                        ),
+                    )
+                )
+
+        existing_accounts_panel = ft.Container(
+            bgcolor=BG_CANVAS,
+            border=ft.Border.all(1, BORDER_SUBTLE),
+            border_radius=8,
+            padding=10,
+            content=ft.Column(
+                spacing=6,
+                controls=[
+                    ft.Row(
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        controls=[
+                            ft.Text("Existing Accounts", size=12, weight=ft.FontWeight.BOLD),
+                            ft.Text("Click to select", size=11, color=TEXT_MUTED),
+                        ],
+                    ),
+                    ft.Column(
+                        spacing=6,
+                        scroll=ft.ScrollMode.AUTO,
+                        height=140,
+                        controls=account_items,
+                    ),
+                ],
+            ),
+        )
+
+        page.controls = [
+            ft.Container(
+                expand=True,
+                alignment=ft.Alignment(0, 0),
+                padding=24,
+                content=styled_card(
+                    width=450,
+                    padding=24,
+                    content=ft.Column(
+                        spacing=12,
+                        controls=[
+                            ft.Row(
+                                spacing=10,
+                                controls=[
+                                    ft.Icon(ft.Icons.CASINO, size=28, color="#84c48d"),
+                                    ft.Column(
+                                        spacing=2,
+                                        controls=[
+                                            ft.Text("Campaign Table", size=20, weight=ft.FontWeight.BOLD),
+                                            ft.Text("Slate & Moss • Self-Hosted 5e Dashboard", size=12, color=TEXT_MUTED),
+                                        ],
+                                    ),
+                                ],
+                            ),
+                            error_banner,
+                            user_tf,
+                            pass_tf,
+                            role_dd,
+                            ft.Button(
+                                content="Enter Table",
+                                icon=ft.Icons.LOGIN,
+                                width=450,
+                                on_click=do_login,
+                            ),
+                            ft.Divider(height=1, color=BORDER_SUBTLE),
+                            quick_seat_bar,
+                            existing_accounts_panel,
+                        ],
+                    ),
+                ),
+            )
+        ]
+        page.update()
+
     def show_dashboard(user: dict):
         state["user"] = user
-        is_dm = user.get("role") == "dm"
-        active_specs = [s for s in state["specs"] if not (s.dm_only and not is_dm)]
-        state["instances"] = {s.key: None for s in state["specs"]}
+        instances: dict[str, ft.Control] = {}
+        for spec in MODULE_SPECS:
+            inst = spec.module_class(page=page, current_user=user, broadcast_fn=broadcast)
+            state[spec.state_key] = inst
+            instances[spec.key] = inst
 
-        tabs: list[ft.Tab] = []
-        tab_views: list[ft.Control] = []
+        tab_body_container = ft.Container(
+            expand=True,
+            padding=14,
+            content=instances[MODULE_SPECS[state["active_tab_index"]].key],
+        )
 
-        for spec in active_specs:
-            try:
-                inst = spec.module_class(page=page, current_user=user, broadcast_fn=broadcast)
-            except TypeError:
-                inst = spec.module_class(page, user, broadcast)
-            state["instances"][spec.key] = inst
+        nav_buttons: list[ft.Button] = []
 
-            tabs.append(ft.Tab(label=spec.title, icon=spec.icon))
-            tab_views.append(
-                ft.Container(
-                    content=inst,
-                    expand=True,
-                    padding=ft.Padding.only(top=10),
+        def select_tab(idx: int):
+            state["active_tab_index"] = idx
+            spec = MODULE_SPECS[idx]
+            mod = instances[spec.key]
+            refresh_fn = getattr(mod, "refresh", None)
+            if callable(refresh_fn):
+                refresh_fn()
+            tab_body_container.content = mod
+            for i, btn in enumerate(nav_buttons):
+                active = i == idx
+                btn.bgcolor = "#3d7a47" if active else BG_ELEVATED
+                btn.color = "#ffffff" if active else TEXT_MUTED
+            page.update()
+
+        for idx, spec in enumerate(MODULE_SPECS):
+            active = idx == state["active_tab_index"]
+            nav_buttons.append(
+                ft.Button(
+                    content=spec.title,
+                    icon=spec.icon,
+                    bgcolor="#3d7a47" if active else BG_ELEVATED,
+                    color="#ffffff" if active else TEXT_MUTED,
+                    on_click=lambda e, tab_idx=idx: select_tab(tab_idx),
                 )
             )
 
-        def logout(e):
-            state["user"] = None
-            state["instances"] = {s.key: None for s in state["specs"]}
-            show_login()
-
-        top_header = ft.Container(
+        top_bar = ft.Container(
             bgcolor=BG_ELEVATED,
-            border=ft.Border.all(1, BORDER_SUBTLE),
-            border_radius=10,
-            padding=ft.Padding.symmetric(horizontal=16, vertical=10),
+            border=ft.Border.only(bottom=ft.BorderSide(1, BORDER_SUBTLE)),
+            padding=ft.Padding.symmetric(horizontal=14, vertical=8),
             content=ft.Row(
                 alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
                 wrap=True,
+                spacing=10,
                 controls=[
-                    ft.Row(
-                        spacing=10,
-                        controls=[
-                            ft.Icon(ft.Icons.FOREST, color=ACCENT_MOSS, size=24),
-                            ft.Text("Campaign Command", size=18, weight=ft.FontWeight.BOLD),
-                            stat_pill(f"{user['username']} ({user['role'].upper()})", bgcolor="#213825", text_color="#84c48d"),
-                        ],
-                    ),
+                    ft.Row(spacing=6, wrap=True, controls=nav_buttons),
                     ft.Row(
                         spacing=8,
                         controls=[
-                            ft.Text("Ctrl+Shift+T: Theme Reload", size=11, color=TEXT_MUTED),
+                            stat_pill(
+                                f"{user.get('username')} ({user.get('role', 'player').upper()})",
+                                bgcolor="#213825",
+                                text_color="#84c48d",
+                            ),
                             ft.OutlinedButton(
-                                content="Logout",
+                                content="Switch Seat",
                                 icon=ft.Icons.LOGOUT,
-                                on_click=logout,
+                                on_click=lambda e: show_login(),
                             ),
                         ],
                     ),
@@ -314,137 +505,20 @@ def main(page: ft.Page):
             ),
         )
 
-        tab_bar = ft.TabBar(tabs=tabs, scrollable=True)
-        tab_view = ft.TabBarView(expand=True, controls=tab_views)
-
-        tabs_container = ft.Tabs(
-            expand=True,
-            length=len(tabs),
-            selected_index=0,
-            content=ft.Column(
+        page.controls = [
+            ft.Column(
                 expand=True,
                 spacing=0,
-                controls=[tab_bar, tab_view],
-            ),
-        )
-
-        page.controls.clear()
-        page.add(
-            ft.Container(
-                expand=True,
-                bgcolor=BG_CANVAS,
-                padding=14,
-                content=ft.Column(
-                    expand=True,
-                    spacing=10,
-                    controls=[top_header, tabs_container],
-                ),
-            )
-        )
-        page.update()
-
-    def show_login():
-        user_tf = ft.TextField(label="Username", autofocus=True, dense=True)
-        pass_tf = ft.TextField(
-            label="Password",
-            password=True,
-            can_reveal_password=True,
-            dense=True,
-        )
-        role_dd = ft.Dropdown(
-            label="Role (when registering a new account)",
-            value="player",
-            dense=True,
-            options=[
-                ft.dropdown.Option("player", "Player"),
-                ft.dropdown.Option("dm", "Dungeon Master (DM)"),
-            ],
-        )
-        err_lbl = ft.Text("", size=12, color="#f28b82")
-
-        def do_login(e):
-            uname = (user_tf.value or "").strip()
-            pwd = pass_tf.value or ""
-            if not uname or not pwd:
-                err_lbl.value = "Enter both username and password."
-                page.update()
-                return
-
-            pw_hash = _hash_password(pwd)
-            with get_conn() as conn:
-                row = conn.execute("SELECT * FROM users WHERE username = ?", (uname,)).fetchone()
-                if row is None:
-                    # First-ever user becomes DM automatically; subsequent new users get chosen role
-                    existing_count = conn.execute("SELECT COUNT(*) AS cnt FROM users").fetchone()["cnt"]
-                    chosen_role = "dm" if existing_count == 0 else (role_dd.value or "player")
-                    conn.execute(
-                        "INSERT INTO users (username, password_hash, role) VALUES (?, ?, ?)",
-                        (uname, pw_hash, chosen_role),
-                    )
-                    row = conn.execute("SELECT * FROM users WHERE username = ?", (uname,)).fetchone()
-                else:
-                    if row["password_hash"] != pw_hash:
-                        err_lbl.value = "Invalid password."
-                        page.update()
-                        return
-
-            show_dashboard(dict(row))
-
-        pass_tf.on_submit = do_login
-
-        card = styled_card(
-            width=400,
-            padding=24,
-            content=ft.Column(
-                spacing=12,
                 controls=[
-                    ft.Row(
-                        spacing=8,
-                        controls=[
-                            ft.Icon(ft.Icons.FOREST, color=ACCENT_MOSS, size=28),
-                            ft.Text("Slate & Moss D&D", size=22, weight=ft.FontWeight.BOLD),
-                        ],
-                    ),
-                    ft.Text(
-                        "Sign in or create a local campaign account (first account defaults to DM).",
-                        size=12,
-                        color=TEXT_MUTED,
-                    ),
-                    user_tf,
-                    pass_tf,
-                    role_dd,
-                    err_lbl,
-                    ft.Button(
-                        content="Enter Campaign",
-                        icon=ft.Icons.LOGIN,
-                        on_click=do_login,
-                    ),
+                    top_bar,
+                    tab_body_container,
                 ],
-            ),
-        )
-
-        page.controls.clear()
-        page.add(
-            ft.Container(
-                expand=True,
-                bgcolor=BG_CANVAS,
-                alignment=ft.Alignment(0, 0),
-                content=card,
             )
-        )
+        ]
         page.update()
 
     show_login()
 
 
 if __name__ == "__main__":
-    host = "0.0.0.0"
-    port = 8550
-    if _is_port_in_use(host, port):
-        print(f"[warn] Port {port} is already in use. Stop the existing process or run on another port.")
-    ft.run(
-        main,
-        host=host,
-        port=port,
-        assets_dir="maps",
-    )
+    ft.run(main, assets_dir=str(MAPS_DIR), port=int(os.environ.get("FLET_PORT", "8550")))
