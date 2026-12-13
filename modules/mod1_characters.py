@@ -826,6 +826,71 @@ class CharactersModule(ft.Column):
 
         budget_color = "#84c48d" if remaining == 0 else "#ffcc80"
 
+        character_identity_controls: list[ft.Control] = [name_tf, species_dd, class_dd, subclass_tf]
+        character_details_controls: list[ft.Control] = [bg_tf, lvl_tf, hp_tf, ac_tf, spd_tf]
+        if is_dm:
+            character_details_controls.append(owner_dd)
+
+        def reset_forge(_e):
+            self._reset_forge()
+
+        def back_to_roster(_e):
+            self._switch_mode("roster")
+
+        forge_controls: list[ft.Control] = [
+            ft.Row(
+                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                wrap=True,
+                controls=[
+                    ft.Column(
+                        spacing=2,
+                        controls=[
+                            ft.Text("27-Point Buy Character Forge", size=20, weight=ft.FontWeight.BOLD),
+                            ft.Text(
+                                "Base scores range from 8 to 15 before species or feat bonuses.",
+                                size=12,
+                                color=TEXT_MUTED,
+                            ),
+                        ],
+                    ),
+                    ft.Row(
+                        spacing=8,
+                        controls=[
+                            stat_pill(
+                                f"Points Remaining: {remaining} / {MAX_POINT_BUY_BUDGET}",
+                                bgcolor="#213825",
+                                text_color=budget_color,
+                            ),
+                            ft.OutlinedButton(
+                                content="Reset Scores",
+                                icon=ft.Icons.REFRESH,
+                                on_click=reset_forge,
+                            ),
+                        ],
+                    ),
+                ],
+            ),
+            ft.Row(spacing=10, wrap=True, controls=character_identity_controls),
+            ft.Row(spacing=10, wrap=True, controls=character_details_controls),
+            ft.Column(spacing=8, controls=stat_rows),
+            notes_tf,
+            err_lbl,
+            ft.Row(
+                spacing=10,
+                controls=[
+                    ft.Button(
+                        content="Forge Character",
+                        icon=ft.Icons.CHECK_CIRCLE,
+                        on_click=create_character,
+                    ),
+                    ft.OutlinedButton(
+                        content="Back to Roster",
+                        on_click=back_to_roster,
+                    ),
+                ],
+            ),
+        ]
+
         return styled_card(
             expand=True,
             padding=18,
@@ -833,58 +898,6 @@ class CharactersModule(ft.Column):
                 expand=True,
                 scroll=ft.ScrollMode.AUTO,
                 spacing=12,
-                controls=[
-                    ft.Row(
-                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-                        wrap=True,
-                        controls=[
-                            ft.Column(
-                                spacing=2,
-                                controls=[
-                                    ft.Text("27-Point Buy Character Forge", size=20, weight=ft.FontWeight.BOLD),
-                                    ft.Text(
-                                        "Base scores range from 8 to 15 before species or feat bonuses.",
-                                        size=12,
-                                        color=TEXT_MUTED,
-                                    ),
-                                ],
-                            ),
-                            ft.Row(
-                                spacing=8,
-                                controls=[
-                                    stat_pill(
-                                        f"Points Remaining: {remaining} / {MAX_POINT_BUY_BUDGET}",
-                                        bgcolor="#213825",
-                                        text_color=budget_color,
-                                    ),
-                                    ft.OutlinedButton(
-                                        content="Reset Scores",
-                                        icon=ft.Icons.REFRESH,
-                                        on_click=lambda e: self._reset_forge(),
-                                    ),
-                                ],
-                            ),
-                        ],
-                    ),
-                    ft.Row(spacing=10, wrap=True, controls=[name_tf, species_dd, class_dd, subclass_tf]),
-                    ft.Row(spacing=10, wrap=True, controls=[bg_tf, lvl_tf, hp_tf, ac_tf, spd_tf] + ([owner_dd] if is_dm else [])),
-                    ft.Column(spacing=8, controls=stat_rows),
-                    notes_tf,
-                    err_lbl,
-                    ft.Row(
-                        spacing=10,
-                        controls=[
-                            ft.Button(
-                                content="Forge Character",
-                                icon=ft.Icons.CHECK_CIRCLE,
-                                on_click=create_character,
-                            ),
-                            ft.OutlinedButton(
-                                content="Back to Roster",
-                                on_click=lambda e: self._switch_mode("roster"),
-                            ),
-                        ],
-                    ),
-                ],
+                controls=forge_controls,
             ),
         )

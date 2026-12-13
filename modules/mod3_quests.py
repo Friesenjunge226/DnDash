@@ -178,11 +178,11 @@ class QuestsModule(ft.Column):
             for idx, obj in visible_objs:
                 is_done = bool(obj.get("done"))
                 is_hidden = bool(obj.get("hidden"))
-                row_items = [
+                row_items: list[ft.Control] = [
                     ft.Checkbox(
                         value=is_done,
                         label=obj.get("text", ""),
-                        on_change=lambda e, qid=q["id"], i=idx: self._toggle_objective_done(qid, i),
+                        on_change=lambda _e, qid=q["id"], i=idx: self._toggle_objective_done(qid, i),
                     )
                 ]
                 if is_dm:
@@ -193,7 +193,7 @@ class QuestsModule(ft.Column):
                             ft.Icons.VISIBILITY_OFF if is_hidden else ft.Icons.VISIBILITY,
                             icon_size=16,
                             tooltip="Toggle Party Visibility",
-                            on_click=lambda e, qid=q["id"], i=idx: self._toggle_objective_hidden(qid, i),
+                            on_click=lambda _e, qid=q["id"], i=idx: self._toggle_objective_hidden(qid, i),
                         )
                     )
                 obj_controls.append(
@@ -221,7 +221,7 @@ class QuestsModule(ft.Column):
                 )
             )
 
-        header_actions = [stat_pill(lbl_pill, bgcolor=bg_pill, text_color=fg_pill)]
+        header_actions: list[ft.Control] = [stat_pill(lbl_pill, bgcolor=bg_pill, text_color=fg_pill)]
         if is_dm:
             status_dd = ft.Dropdown(
                 value=q["status"],
@@ -241,7 +241,7 @@ class QuestsModule(ft.Column):
                         ft.Icons.DELETE_OUTLINE,
                         icon_size=18,
                         tooltip="Delete Quest",
-                        on_click=lambda e, qid=q["id"]: self._delete_quest(qid),
+                        on_click=lambda _e, qid=q["id"]: self._delete_quest(qid),
                     ),
                 ]
             )

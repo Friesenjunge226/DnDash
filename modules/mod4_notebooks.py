@@ -504,7 +504,7 @@ class NotebooksModule(ft.Column):
             controls=[stat_pill(f"#{tg}") for tg in tag_list],
         )
 
-        meta_bits = [
+        meta_bits: list[ft.Control] = [
             stat_pill(active_note.get("style") or "Normal Text", bgcolor="#213825", text_color="#84c48d"),
             stat_pill(f"Tabs: {len(all_notes)}/{MAX_SUBTABS_PER_USER}"),
         ]
@@ -519,50 +519,54 @@ class NotebooksModule(ft.Column):
             else content_tf
         )
 
+        header_controls: list[ft.Control] = [
+            ft.Row(spacing=8, wrap=True, controls=meta_bits),
+            ft.Row(
+                spacing=8,
+                controls=[
+                    ft.OutlinedButton(
+                        content="Edit Source" if self.show_preview else "Preview",
+                        icon=ft.Icons.EDIT if self.show_preview else ft.Icons.PREVIEW,
+                        on_click=toggle_preview_mode,
+                    ),
+                    ft.Button(
+                        content="Save Note",
+                        icon=ft.Icons.SAVE,
+                        on_click=lambda _e, nid=active_note["id"]: self._save_note(
+                            nid,
+                            title_tf.value or "",
+                            style_dd.value or "Normal Text",
+                            tags_tf.value or "",
+                            content_tf.value or "",
+                        ),
+                    ),
+                    ft.IconButton(
+                        ft.Icons.DELETE_OUTLINE,
+                        tooltip="Delete Sub-Tab",
+                        on_click=lambda _e, nid=active_note["id"]: self._delete_note(nid),
+                    ),
+                ],
+            ),
+        ]
+
+        editor_controls: list[ft.Control] = [
+            ft.Row(
+                alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                wrap=True,
+                controls=header_controls,
+            ),
+            ft.Row(spacing=10, wrap=True, controls=[title_tf, style_dd, tags_tf]),
+            tag_pills,
+            body_area,
+        ]
+
         self.editor_container.content = styled_card(
             expand=True,
             padding=16,
             content=ft.Column(
                 expand=True,
                 spacing=10,
-                controls=[
-                    ft.Row(
-                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-                        wrap=True,
-                        controls=[
-                            ft.Row(spacing=8, wrap=True, controls=meta_bits),
-                            ft.Row(
-                                spacing=8,
-                                controls=[
-                                    ft.OutlinedButton(
-                                        content="Edit Source" if self.show_preview else "Preview",
-                                        icon=ft.Icons.EDIT if self.show_preview else ft.Icons.PREVIEW,
-                                        on_click=toggle_preview_mode,
-                                    ),
-                                    ft.Button(
-                                        content="Save Note",
-                                        icon=ft.Icons.SAVE,
-                                        on_click=lambda e, nid=active_note["id"]: self._save_note(
-                                            nid,
-                                            title_tf.value or "",
-                                            style_dd.value or "Normal Text",
-                                            tags_tf.value or "",
-                                            content_tf.value or "",
-                                        ),
-                                    ),
-                                    ft.IconButton(
-                                        ft.Icons.DELETE_OUTLINE,
-                                        tooltip="Delete Sub-Tab",
-                                        on_click=lambda e, nid=active_note["id"]: self._delete_note(nid),
-                                    ),
-                                ],
-                            ),
-                        ],
-                    ),
-                    ft.Row(spacing=10, wrap=True, controls=[title_tf, style_dd, tags_tf]),
-                    tag_pills,
-                    body_area,
-                ],
+                controls=editor_controls,
             ),
         )
 

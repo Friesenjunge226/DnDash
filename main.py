@@ -1,4 +1,5 @@
 import hashlib
+import inspect
 import os
 import secrets
 from dataclasses import dataclass
@@ -36,7 +37,7 @@ class ModuleSpec:
     key: str
     state_key: str
     title: str
-    icon: str
+    icon: ft.IconData
     module_class: type
     topics: tuple[str, ...]
 
@@ -212,7 +213,7 @@ def main(page: ft.Page):
         fn = getattr(ctrl, "focus", None)
         if callable(fn):
             res = fn()
-            if hasattr(res, "__await__"):
+            if inspect.isawaitable(res):
                 async def _run():
                     await res
 
@@ -486,7 +487,7 @@ def main(page: ft.Page):
             content=instances[MODULE_SPECS[state["active_tab_index"]].key],
         )
 
-        nav_buttons: list[ft.Button] = []
+        nav_buttons: list[ft.Control] = []
 
         def select_tab(idx: int):
             state["active_tab_index"] = idx
@@ -497,9 +498,10 @@ def main(page: ft.Page):
                 refresh_fn()
             tab_body_container.content = mod
             for i, btn in enumerate(nav_buttons):
-                active = i == idx
-                btn.bgcolor = "#3d7a47" if active else BG_ELEVATED
-                btn.color = "#ffffff" if active else TEXT_MUTED
+                if isinstance(btn, ft.Button):
+                    active = i == idx
+                    btn.bgcolor = "#3d7a47" if active else BG_ELEVATED
+                    btn.color = "#ffffff" if active else TEXT_MUTED
             page.update()
 
         for idx, spec in enumerate(MODULE_SPECS):
@@ -535,7 +537,7 @@ def main(page: ft.Page):
                             ft.OutlinedButton(
                                 content="Switch Seat",
                                 icon=ft.Icons.LOGOUT,
-                                on_click=lambda e: show_login(),
+                                on_click=lambda _: show_login(),
                             ),
                         ],
                     ),
@@ -543,16 +545,15 @@ def main(page: ft.Page):
             ),
         )
 
-        page.controls = [
-            ft.Column(
-                expand=True,
-                spacing=0,
-                controls=[
-                    top_bar,
-                    tab_body_container,
-                ],
-            )
-        ]
+        main_column: ft.Column = ft.Column(
+            expand=True,
+            spacing=0,
+            controls=[
+                top_bar,
+                tab_body_container,
+            ],
+        )
+        page.controls = [main_column]
         page.update()
 
     show_login()

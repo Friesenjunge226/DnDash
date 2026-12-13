@@ -250,11 +250,11 @@ class SceneModule(ft.Column):
         atlas_rows = ft.Column(spacing=8, scroll=ft.ScrollMode.AUTO, height=220)
         for m in maps_list:
             is_act = bool(m["is_active"])
-            controls_right = [
+            controls_right: list[ft.Control] = [
                 ft.Button(
                     content="Active" if is_act else "Show Map",
                     disabled=is_act,
-                    on_click=lambda e, mid=m["id"]: self._activate_map(mid),
+                    on_click=lambda _e, mid=m["id"]: self._activate_map(mid),
                 )
             ]
             if self.user["role"] == "dm":
@@ -263,7 +263,7 @@ class SceneModule(ft.Column):
                         ft.Icons.DELETE_OUTLINE,
                         icon_size=18,
                         tooltip="Delete Map",
-                        on_click=lambda e, mid=m["id"]: self._delete_map(mid),
+                        on_click=lambda _e, mid=m["id"]: self._delete_map(mid),
                     )
                 )
 
